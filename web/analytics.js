@@ -59,8 +59,9 @@
   const compact = value => numeric(value) >= 10000 ? compactNf.format(Math.max(0, numeric(value))) : number(value);
   const currency = value => {
     const amount = Math.max(0, numeric(value));
-    const digits = amount >= 1 ? 2 : amount >= .01 ? 4 : 6;
-    return `$${nf.format(Number(amount.toFixed(digits)))}`;
+    const digits = amount >= 1 ? 2 : amount >= .01 ? 3 : 6;
+    const rounded = Number(amount.toFixed(digits));
+    return rounded === 0 ? '$0' : `$${new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: digits }).format(rounded)}`;
   };
   const currencyExact = value => `$${Math.max(0, numeric(value)).toFixed(6)}`;
   const cachePercent = (value, available) => cacheMetrics.formatPercent(value, available);

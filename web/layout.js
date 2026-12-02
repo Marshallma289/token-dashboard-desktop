@@ -262,7 +262,11 @@
     document.querySelectorAll('[data-view-panel]').forEach(panel => { panel.hidden = panel.dataset.viewPanel !== activeView; });
     viewTabs.forEach((id, view) => setTabState(byId(id), view === activeView));
     const main = byId('main');
-    if (main) main.classList.toggle('is-skills-view', skillsOpen);
+    if (main) {
+      main.classList.toggle('is-skills-view', skillsOpen);
+      main.dataset.view = activeView;
+    }
+    if (previousView && previousView !== activeView && window.scrollY > 0) window.scrollTo(0, 0);
     Object.entries(subviewTabs).forEach(([view, tabs]) => {
       document.querySelectorAll('[data-subview-panel]').forEach(panel => {
         const parentView = panel.closest('[data-view-panel]');
@@ -618,6 +622,19 @@
     }
     requestVisibleCharts();
   }
+  const shortcutViews = ['overview', 'trends', 'usage', 'pricing', 'skills'];
+  function viewShortcut(event) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.defaultPrevented) return;
+    if (document.querySelector('dialog[open]')) return;
+    const index = Number(event.key) - 1;
+    const view = shortcutViews[index];
+    if (!view) return;
+    event.preventDefault();
+    if (showView(view)) {
+      const tab = document.querySelector(`#workspaceNavigation [data-view="${view}"]`);
+      if (tab && document.activeElement && document.activeElement.closest('#workspaceNavigation')) tab.focus();
+    }
+  }
   function bindNavigation() {
     const navigation = byId('workspaceNavigation');
     if (navigation && window.matchMedia) {
@@ -650,6 +667,7 @@
     });
     document.addEventListener('keydown', moveTabFocus);
     document.addEventListener('keydown', layoutKeydown);
+    document.addEventListener('keydown', viewShortcut);
     document.addEventListener('change', updateControl);
     document.addEventListener('pointerdown', beginInteraction);
     document.addEventListener('pointermove', moveInteraction, { passive: false });

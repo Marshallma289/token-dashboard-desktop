@@ -105,6 +105,7 @@
     action.textContent = current.state === 'available' ? '立即更新' : current.state === 'error' ? '重试检查' : busy ? (current.state === 'checking' ? '检查中…' : '更新中…') : '检查更新';
     $('#updateButton').textContent = current.state === 'available' ? '有更新' : current.state === 'error' ? '更新失败' : showProgress ? '更新中…' : '检查更新';
     $('#updateButton').title = current.state === 'error' ? $('#updateStatus').textContent : '检查应用更新';
+    $('#updateButton').dataset.state = current.state || 'idle';
   }
 
   function scheduleUpdatePoll() {
@@ -284,8 +285,9 @@
 
   function formatCurrency(value) {
     const number = Math.max(0, toNumber(value));
-    const decimals = number >= 1 ? 2 : number >= .01 ? 4 : 6;
-    return `$${nf.format(Number(number.toFixed(decimals)))}`;
+    const decimals = number >= 1 ? 2 : number >= .01 ? 3 : 6;
+    const rounded = Number(number.toFixed(decimals));
+    return rounded === 0 ? '$0' : `$${new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: decimals }).format(rounded)}`;
   }
 
   function formatCurrencyDetailed(value) {
@@ -778,6 +780,47 @@
     const selected = [state.provider, state.workspace, state.model].filter(value => value !== 'all').length;
     count.hidden = selected === 0;
     count.textContent = selected ? String(selected) : '';
+    renderActiveFilterChips();
+  }
+
+  const filterChipFields = [
+    { key: 'provider', select: '#providerFilter', label: '供应商' },
+    { key: 'workspace', select: '#workspaceFilter', label: '工作空间' },
+    { key: 'model', select: '#modelFilter', label: '模型' }
+  ];
+
+  function renderActiveFilterChips() {
+    const host = $('#activeFilterChips');
+    if (!host) return;
+    const chips = filterChipFields.filter(field => state[field.key] && state[field.key] !== 'all').map(field => {
+      const select = $(field.select);
+      const option = select && Array.from(select.options).find(item => item.value === state[field.key]);
+      const value = option ? option.textContent : state[field.key];
+      return `<span class="filter-chip"><span class="filter-chip-label">${htmlEscape(field.label)}</span><span class="filter-chip-value" title="${htmlEscape(value)}">${htmlEscape(value)}</span><button type="button" data-clear-filter="${field.key}" aria-label="清除${htmlEscape(field.label)}筛选：${htmlEscape(value)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></span>`;
+    });
+    host.hidden = chips.length === 0;
+    host.innerHTML = chips.length ? chips.join('') + (chips.length > 1 ? '<button type="button" class="filter-chip-clear" data-clear-filter="all">全部清除</button>' : '') : '';
+  }
+
+  function clearFilterChip(key) {
+    const keys = key === 'all' ? filterChipFields.map(field => field.key) : [key];
+    keys.forEach(item => { state[item] = 'all'; });
+    filterChipFields.forEach(field => { const select = $(field.select); if (select && keys.includes(field.key)) select.value = 'all'; });
+    state.tablePage = 1;
+    updateAdvancedFiltersCount();
+    fetchDashboard();
+    const button = $('#advancedFiltersButton');
+    if (button && document.activeElement === document.body) button.focus();
+  }
+
+  function bindStickyTop() {
+    const top = $('#workspaceTop');
+    if (!top || !('IntersectionObserver' in window)) return;
+    const sentinel = document.createElement('div');
+    sentinel.className = 'workspace-top-sentinel';
+    sentinel.setAttribute('aria-hidden', 'true');
+    top.before(sentinel);
+    new IntersectionObserver(([entry]) => top.classList.toggle('is-stuck', !entry.isIntersecting)).observe(sentinel);
   }
 
   function renderKpis(data) {
@@ -1324,7 +1367,21 @@
         filters.hidden = !filters.hidden;
         advancedButton.setAttribute('aria-expanded', String(!filters.hidden));
       });
+      document.addEventListener('keydown', event => {
+        const filters = $('#advancedFilters');
+        if (event.key !== 'Escape' || filters.hidden || document.querySelector('dialog[open]')) return;
+        if (document.activeElement && document.activeElement.closest('.chart-host')) return;
+        filters.hidden = true;
+        advancedButton.setAttribute('aria-expanded', 'false');
+        if (!document.activeElement || document.activeElement === document.body || filters.contains(document.activeElement)) advancedButton.focus();
+      });
     }
+    const chipHost = $('#activeFilterChips');
+    if (chipHost) chipHost.addEventListener('click', event => {
+      const button = event.target.closest('[data-clear-filter]');
+      if (button) clearFilterChip(button.dataset.clearFilter);
+    });
+    bindStickyTop();
     $('#updateButton').addEventListener('click', () => {
       const dialog = $('#updateDialog');
       if (!dialog.open) dialog.showModal();

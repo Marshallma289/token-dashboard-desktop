@@ -16,15 +16,16 @@ import hashlib
 import ipaddress
 import json
 import math
-import mimetypes
 import os
 from pathlib import Path
 import sqlite3
 import stat as stat_mode
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import zipfile
 import webbrowser
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
@@ -1330,6 +1331,28 @@ class DashboardDB:
                 raise
         self._load_pricing_catalog()
         self._backfill_pricing_snapshots()
+        self._fill_missing_openai_prices()
+
+    def _fill_missing_openai_prices(self) -> None:
+        """Repair only missing catalog quotes. Keep priced and free snapshots frozen."""
+        with self._lock, self._connection:
+            rows = self._connection.execute("""
+                SELECT s.id, c.model, c.provider, s.timestamp, s.input_tokens,
+                       s.cached_input_tokens, s.cache_write_input_tokens, s.output_tokens
+                FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
+                JOIN history_contexts c ON c.id=s.context_id
+                JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                WHERE s.pricing_status='unpriced' AND s.source_kind='codex'
+                  AND c.model IN ('gpt-6.1-terra','gpt-6.3-astra')
+                  AND json_extract(p.snapshot_json,'$.note')='No official price is configured for this model.'
+            """).fetchall()
+            for row in rows:
+                quote = self._quote_for_usage(
+                    row["model"], row["provider"], row["timestamp"], row["input_tokens"],
+                    row["cached_input_tokens"], row["cache_write_input_tokens"], row["output_tokens"])
+                if quote["pricing_status"] == "priced":
+                    self._save_quote_on_snapshot(row["id"], quote)
+
 
     def _open_connection(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -2009,8 +2032,12 @@ class DashboardDB:
                     PRIMARY KEY(file_id, logical_key)) WITHOUT ROWID""",
                 "CREATE INDEX IF NOT EXISTS idx_history_logical ON history_sources(logical_key)",
                 "CREATE INDEX IF NOT EXISTS idx_history_day ON history_snapshots(day)",
-                "CREATE INDEX IF NOT EXISTS idx_history_task ON history_snapshots(task_id)",
-                "CREATE INDEX IF NOT EXISTS idx_history_thread ON history_snapshots(thread_key)",
+                # Only Hermes filters task_id directly. Codex resolves task members
+                # by thread, retaining the full equality check after prefix lookup.
+                """CREATE INDEX IF NOT EXISTS idx_history_hermes_task
+                    ON history_snapshots(task_id) WHERE source_kind='hermes'""",
+                """CREATE INDEX IF NOT EXISTS idx_history_thread_prefix
+                    ON history_snapshots(substr(thread_key,1,10))""",
                 "CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history_snapshots(timestamp DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_history_tokens ON history_snapshots(total_tokens DESC, timestamp DESC)",
                 """CREATE TABLE IF NOT EXISTS thread_relationships (
@@ -2084,6 +2111,13 @@ class DashboardDB:
                         self._connection.execute(
                             "ALTER TABLE history_snapshots ADD COLUMN %s %s" % (column, definition))
             self._connection.execute("DROP VIEW IF EXISTS usage_records")
+            compact_indexes = self._connection.execute("""
+                SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='history_snapshots'
+                AND name IN ('idx_history_task','idx_history_thread') LIMIT 1
+            """).fetchone()
+            if compact_indexes:
+                self._connection.execute("DROP INDEX IF EXISTS idx_history_task")
+                self._connection.execute("DROP INDEX IF EXISTS idx_history_thread")
             for statement in statements:
                 self._connection.execute(statement)
             if not self._connection.execute(
@@ -2176,6 +2210,13 @@ class DashboardDB:
         if self._connection.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
             self._connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             self._connection.execute("VACUUM")
+        elif compact_indexes:
+            # Repack only once on upgrade. A busy disk or a second connection
+            # must not block startup; incremental vacuum will reclaim free pages.
+            try:
+                self._connection.execute("VACUUM")
+            except sqlite3.OperationalError:
+                pass
         self._connection.execute("PRAGMA journal_size_limit=1048576")
         self._connection.execute("PRAGMA wal_autocheckpoint=256")
         self._last_maintenance = time.monotonic()
@@ -2944,7 +2985,14 @@ class DashboardDB:
                 params.append(canonical_model(model))
             predicate = (" WHERE " + " AND ".join(where)) if where else ""
             rows = reader.execute(
-                "SELECT * FROM usage_records" + predicate + " ORDER BY day, hour, timestamp, request_id",
+                """SELECT request_id, timestamp, day, hour, provider, model, workspace,
+                          input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
+                          reasoning_output_tokens, total_tokens, source_kind, api_call_count, hermes_metadata,
+                          speed_group_key, speed_output_tokens, speed_duration_ms, speed_exclusion_reason,
+                          cache_read_available, cache_write_available, ttft_ms, pricing_status, rate_snapshot,
+                          cost_before_discount_usd, cost_after_discount_usd, cache_savings_before_discount_usd,
+                          cache_savings_after_discount_usd FROM usage_records"""
+                + predicate + " ORDER BY day, hour, timestamp, request_id",
                 params,
             ).fetchall()
         finally:
@@ -3031,8 +3079,8 @@ class DashboardDB:
                     raise ValueError('invalid Hermes session key')
             else:
                 thread_key = self._validate_thread_key(thread_key)
-            where.append("thread_key = ?")
-            params.append(thread_key)
+            where.append("substr(thread_key,1,10) = ? AND thread_key = ?")
+            params.extend((thread_key[:10], thread_key))
         if task_id and source_kind == 'hermes':
             where.append('task_id = ?')
             params.append('' if task_id == '主对话' else task_id)
@@ -3043,6 +3091,10 @@ class DashboardDB:
                        if self._root_thread_key(key, relations) == task_root}
             members.add(task_root)
             if members:
+                if len(members) <= 256:
+                    prefixes = sorted({key[:10] for key in members})
+                    where.append("substr(thread_key,1,10) IN (%s)" % ",".join("?" for _ in prefixes))
+                    params.extend(prefixes)
                 where.append("thread_key IN (%s)" % ",".join("?" for _ in members))
                 params.extend(sorted(members))
             else:
@@ -3435,6 +3487,29 @@ class DashboardDB:
             "preview_token": token,
         }
 
+    def _reprice_backup_locked(self) -> Path:
+        """Publish a verified ZIP beside the database before changing any prices."""
+        stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        destination = self.db_path.parent / f"usage-reprice-{stamp}-{uuid.uuid4().hex}.zip"
+        with tempfile.TemporaryDirectory(dir=self.db_path.parent, prefix=".reprice-") as folder:
+            copy = Path(folder) / "usage.sqlite3"
+            backup = sqlite3.connect(str(copy), timeout=5.0)
+            try:
+                self._connection.backup(backup)
+                check = backup.execute("PRAGMA integrity_check").fetchone()
+                if not check or check[0] != "ok":
+                    raise sqlite3.DatabaseError("reprice backup integrity check failed")
+            finally:
+                backup.close()
+            archive = Path(folder) / "backup.zip"
+            with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=3) as handle:
+                handle.write(copy, copy.name)
+            with zipfile.ZipFile(archive) as handle:
+                if handle.namelist() != [copy.name] or handle.testzip() is not None:
+                    raise sqlite3.DatabaseError("reprice archive integrity check failed")
+            archive.replace(destination)
+        return destination
+
     def reprice_apply(self, preview_token: str) -> Dict[str, Any]:
         if not isinstance(preview_token, str) or len(preview_token) != 32:
             raise ValueError("invalid or expired preview")
@@ -3461,16 +3536,7 @@ class DashboardDB:
                 self._connection.execute("DELETE FROM reprice_previews WHERE token=?", (preview_token,))
                 self._connection.commit()
                 raise ValueError("usage data changed after preview")
-            stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup_path = self.db_path.parent / ("usage-reprice-%s-%s.sqlite3" % (stamp, uuid.uuid4().hex[:8]))
-            backup = sqlite3.connect(str(backup_path), timeout=5.0)
-            try:
-                self._connection.backup(backup)
-                check = backup.execute("PRAGMA integrity_check").fetchone()
-                if not check or check[0] != "ok":
-                    raise sqlite3.DatabaseError("reprice backup integrity check failed")
-            finally:
-                backup.close()
+            backup_path = self._reprice_backup_locked()
             updated = 0
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
@@ -3539,64 +3605,76 @@ class DashboardDB:
 
     @staticmethod
     def _add_metrics(target: Dict[str, Any], row: Mapping[str, Any], quote: Any) -> None:
-        for key in (
-            "input_tokens",
-            "output_tokens",
-            "cached_input_tokens",
-            "cache_write_input_tokens",
-            "reasoning_output_tokens",
-            "total_tokens",
-        ):
-            target[key] += int(row[key] or 0)
-        target['request_metric_count'] += int(row['source_kind'] == 'codex')
-        target["request_count"] += _request_weight(row)
-        speed_key = row["speed_group_key"]
-        request_id = str(row["request_id"] if "request_id" in row.keys() else "")
-        candidate_key = str(speed_key or request_id) if row['source_kind'] == 'codex' else ''
-        if candidate_key:
-            target["_speed_candidate_keys"].add(candidate_key)
-        if speed_key and speed_key not in target["_speed_keys"] and float(row["speed_duration_ms"] or 0) > 0:
-            target["_speed_keys"].add(speed_key)
-            target["speed_sample_count"] += 1
-            target["speed_output_tokens"] += int(row["speed_output_tokens"] or 0)
-            target["speed_duration_ms"] += float(row["speed_duration_ms"] or 0)
-        exclusion = row["speed_exclusion_reason"] if "speed_exclusion_reason" in row.keys() else None
-        if exclusion and exclusion != "outside_sample_day" and candidate_key and candidate_key not in target["_speed_exclusion_keys"]:
-            target["_speed_exclusion_keys"].add(candidate_key)
-            target["_speed_exclusions"][str(exclusion)] = target["_speed_exclusions"].get(str(exclusion), 0) + 1
-        ttft = _as_float(row["ttft_ms"] if "ttft_ms" in row.keys() else None)
-        ttft_key = str(speed_key or request_id)
-        if ttft and ttft > 0 and ttft_key and ttft_key not in target["_ttft_keys"]:
-            target["_ttft_keys"].add(ttft_key)
-            target["_ttft_values"].append(ttft)
-            target["ttft_sample_count"] += 1
-        target["fresh_input_tokens"] += _fresh_input_tokens(
-            row["input_tokens"], row["cached_input_tokens"], row["cache_write_input_tokens"],
-            input_includes_cache=_input_includes_cache(row))
-        target["cache_read_available_count"] += _request_weight(row) * int(bool(row["cache_read_available"]))
-        target["cache_write_available_count"] += _request_weight(row) * int(bool(row["cache_write_available"]))
-        if bool(row["cache_read_available"]):
-            target["cache_read_input_tokens"] += _cache_input_tokens(row)
-            target["_cache_read_cached_tokens"] += int(row["cached_input_tokens"] or 0)
-        if quote["is_priced"]:
-            before = float(quote["cost_before_discount_usd"] or 0)
-            after = float(quote["cost_after_discount_usd"] or 0)
-            target["cost_before_discount_usd"] += before
-            target["cost_after_discount_usd"] += after
-            target["estimated_cost_usd"] += after
-            target["cache_savings_before_discount_usd"] += float(quote["cache_savings_before_discount_usd"] or 0)
-            target["cache_savings_after_discount_usd"] += float(quote["cache_savings_after_discount_usd"] or 0)
-            target["priced_tokens"] += int(row["total_tokens"] or 0)
-            target["priced_request_count"] += _request_weight(row)
-        else:
-            target["unpriced_tokens"] += int(row["total_tokens"] or 0)
-            target["unpriced_request_count"] += _request_weight(row)
+        DashboardDB._accumulate_metrics((target,), row, quote)
 
-    def _stored_quote(self, row: Mapping[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _accumulate_metrics(targets, row, quote):
+        # Compute request contributions once. Sample deduplication is group-specific.
+        weight = _request_weight(row)
+        codex = row["source_kind"] == "codex"
+        speed_key = row["speed_group_key"]
+        sample = str(speed_key or row["request_id"])
+        candidate = sample if codex else ""
+        duration = float(row["speed_duration_ms"] or 0)
+        exclusion = row["speed_exclusion_reason"]
+        ttft = _as_float(row["ttft_ms"])
+        fresh = _fresh_input_tokens(row["input_tokens"], row["cached_input_tokens"],
+                                    row["cache_write_input_tokens"], _input_includes_cache(row))
+        read = bool(row["cache_read_available"])
+        cache_input = _cache_input_tokens(row) if read else 0
+        priced = quote["is_priced"]
+        for target in targets:
+            for key in ("input_tokens", "output_tokens", "cached_input_tokens",
+                        "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens"):
+                target[key] += row[key] or 0
+            target["request_metric_count"] += codex
+            target["request_count"] += weight
+            if candidate:
+                target["_speed_candidate_keys"].add(candidate)
+            if speed_key and duration > 0 and speed_key not in target["_speed_keys"]:
+                target["_speed_keys"].add(speed_key)
+                target["speed_sample_count"] += 1
+                target["speed_output_tokens"] += int(row["speed_output_tokens"] or 0)
+                target["speed_duration_ms"] += duration
+            if (exclusion and exclusion != "outside_sample_day" and candidate
+                    and candidate not in target["_speed_exclusion_keys"]):
+                target["_speed_exclusion_keys"].add(candidate)
+                counts = target["_speed_exclusions"]
+                counts[str(exclusion)] = counts.get(str(exclusion), 0) + 1
+            if ttft and ttft > 0 and sample and sample not in target["_ttft_keys"]:
+                target["_ttft_keys"].add(sample)
+                target["_ttft_values"].append(ttft)
+                target["ttft_sample_count"] += 1
+            target["fresh_input_tokens"] += fresh
+            if read:
+                target["cache_read_available_count"] += weight
+                target["cache_read_input_tokens"] += cache_input
+                target["_cache_read_cached_tokens"] += row["cached_input_tokens"] or 0
+            if row["cache_write_available"]:
+                target["cache_write_available_count"] += weight
+            if priced:
+                target["cost_before_discount_usd"] += quote["cost_before_discount_usd"] or 0
+                target["cost_after_discount_usd"] += quote["cost_after_discount_usd"] or 0
+                target["estimated_cost_usd"] += quote["cost_after_discount_usd"] or 0
+                target["cache_savings_before_discount_usd"] += quote["cache_savings_before_discount_usd"] or 0
+                target["cache_savings_after_discount_usd"] += quote["cache_savings_after_discount_usd"] or 0
+                target["priced_tokens"] += row["total_tokens"] or 0
+                target["priced_request_count"] += weight
+            else:
+                target["unpriced_tokens"] += row["total_tokens"] or 0
+                target["unpriced_request_count"] += weight
+
+    def _stored_quote(self, row: Mapping[str, Any], *, dashboard_rates=None) -> Dict[str, Any]:
         status = str(row["pricing_status"] or "unpriced")
         before = _as_float(row["cost_before_discount_usd"])
         after = _as_float(row["cost_after_discount_usd"])
-        rate_snapshot = self._json_object(row["rate_snapshot"])
+        raw = row["rate_snapshot"]
+        if dashboard_rates is None:
+            rate_snapshot = self._json_object(raw)
+        else:
+            if raw not in dashboard_rates:
+                dashboard_rates[raw] = self._json_object(raw)
+            rate_snapshot = dashboard_rates[raw]
         is_priced = status in ("priced", "free")
         if is_priced and (before is None or after is None):
             result = self._quote_for_usage(
@@ -3612,10 +3690,11 @@ class DashboardDB:
             "cost_before_discount_usd": before,
             "cost_after_discount_usd": after,
             "estimated_cost_usd": after,
-            "cost_multiplier": (_as_float(row["cost_multiplier"])
-                                if _as_float(row["cost_multiplier"]) is not None else 1.0),
+            **({"cost_multiplier": (_as_float(row["cost_multiplier"])
+                                    if row["cost_multiplier"] is not None else 1.0),
+                "cost_breakdown_before_discount": self._json_object(row["cost_breakdown_before_discount"])}
+               if dashboard_rates is None else {}),
             "rate_snapshot": rate_snapshot,
-            "cost_breakdown_before_discount": self._json_object(row["cost_breakdown_before_discount"]),
             "cache_savings_before_discount_usd": _as_float(row["cache_savings_before_discount_usd"]),
             "cache_savings_after_discount_usd": _as_float(row["cache_savings_after_discount_usd"]),
             "pricing_model": rate_snapshot.get("model"),
@@ -3752,22 +3831,27 @@ class DashboardDB:
         unpriced_model_groups: Dict[Tuple[str, str], int] = {}
         request_sizes: List[int] = []
         provider_groups: Dict[str, Dict[str, str]] = {}
-        for row in rows:
-            quote = self._stored_quote(row)
-            self._add_metrics(summary, row, quote)
+        dashboard_rates = {}
+        for record in rows:
+            row = dict(record)
+            quote = self._stored_quote(row, dashboard_rates=dashboard_rates)
+            targets = [summary]
             if row['source_kind'] == 'codex':
                 request_sizes.append(int(row['total_tokens'] or 0))
             workspace_key = str(row["workspace"])
-            workspace_groups.setdefault(workspace_key, self._empty_metrics())
-            self._add_metrics(workspace_groups[workspace_key], row, quote)
+            if workspace_key not in workspace_groups:
+                workspace_groups[workspace_key] = self._empty_metrics()
+            targets.append(workspace_groups[workspace_key])
             undated = self._hermes_undated(row)
             day_key = '' if undated else str(row["day"])
             if not undated:
                 active_key = (day_key, int(row["hour"]))
-                active_groups.setdefault(active_key, self._empty_metrics())
-                self._add_metrics(active_groups[active_key], row, quote)
-                daily_groups.setdefault(day_key, self._empty_metrics())
-                self._add_metrics(daily_groups[day_key], row, quote)
+                if active_key not in active_groups:
+                    active_groups[active_key] = self._empty_metrics()
+                targets.append(active_groups[active_key])
+                if day_key not in daily_groups:
+                    daily_groups[day_key] = self._empty_metrics()
+                targets.append(daily_groups[day_key])
             canonical = canonical_model(row["model"])
             model_key = (
                 day_key,
@@ -3775,8 +3859,10 @@ class DashboardDB:
                 self._provider_label(row),
                 canonical, str(row["source_kind"]),
             )
-            model_groups.setdefault(model_key, self._empty_metrics())
-            self._add_metrics(model_groups[model_key], row, quote)
+            if model_key not in model_groups:
+                model_groups[model_key] = self._empty_metrics()
+            targets.append(model_groups[model_key])
+            self._accumulate_metrics(targets, row, quote)
             model_source_names.setdefault(model_key, set()).add(str(row["model"]))
             pricing_group = model_pricing_groups.setdefault(
                 model_key,
@@ -4442,9 +4528,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except OSError:
             self._write_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
             return
-        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if path.suffix == ".js":
-            content_type = "text/javascript"
+        # The dashboard serves a fixed set of assets. Avoid OS MIME database
+        # initialization on concurrent requests during the first page load.
+        content_type = {".js": "text/javascript", ".css": "text/css", ".html": "text/html"}.get(
+            path.suffix, "application/octet-stream")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -4690,6 +4777,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 class DashboardHTTPServer(ThreadingHTTPServer):
+    # WebView2 opens parallel connections for scripts, styles and API calls.
+    # The default backlog of five can drop assets during a cold start.
+    request_queue_size = 64
     daemon_threads = True
     allow_reuse_address = True
 

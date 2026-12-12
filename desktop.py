@@ -810,7 +810,9 @@ def _check_gui_smoke_window(window, *, timeout=40) -> int:
             break
         time.sleep(.1)
     else:
-        raise RuntimeError(f"Dashboard did not render {_GUI_SMOKE_TOKENS} Tokens / 1 request: {state!r}")
+        resources = window.evaluate_js("""performance.getEntriesByType('resource').map(
+            r => [new URL(r.name).pathname, r.responseStatus, r.decodedBodySize])""")
+        raise RuntimeError(f"Dashboard did not render {_GUI_SMOKE_TOKENS} Tokens / 1 request: {state!r}, resources: {resources!r}")
     if window.evaluate_js(r"""(() => {
         const tab = document.querySelector('#viewTabTrends');
         tab.click();

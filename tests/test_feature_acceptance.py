@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from contextlib import closing
 from datetime import datetime, timezone
 from http.client import HTTPResponse
@@ -299,7 +300,13 @@ class FeatureAcceptanceTests(unittest.TestCase):
         self.assertEqual(preview["cost_after_discount_usd"], 2.0)
         applied = self.post_json("/api/reprice", {"preview_token": preview["preview_token"]})
         self.assertEqual(applied["updated_count"], 1)
-        self.assertTrue(Path(applied["backup_path"]).is_file())
+        with zipfile.ZipFile(applied["backup_path"]) as archive, tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(archive.namelist(), ["usage.sqlite3"])
+            restored = archive.extract("usage.sqlite3", folder)
+            with closing(sqlite3.connect(restored)) as copy:
+                self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertAlmostEqual(copy.execute(
+                    "SELECT cost_after_discount_usd FROM usage_records").fetchone()[0], 0.8)
 
         self.log.unlink()
         self.db.scan()

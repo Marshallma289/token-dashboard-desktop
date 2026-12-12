@@ -123,6 +123,10 @@ class HermesMigrationTests(unittest.TestCase):
             columns = {r[1] for r in connection.execute('PRAGMA table_info(history_snapshots)')}
             # Build the previous release schema even after this release gains columns.
             connection.execute('DROP VIEW usage_records')
+            connection.execute('DROP INDEX idx_history_hermes_task')
+            connection.execute('DROP INDEX idx_history_thread_prefix')
+            connection.execute('CREATE INDEX idx_history_task ON history_snapshots(task_id)')
+            connection.execute('CREATE INDEX idx_history_thread ON history_snapshots(thread_key)')
             for name in ('source_kind', 'api_call_count', 'hermes_metadata'):
                 if name in columns:
                     connection.execute('ALTER TABLE history_snapshots DROP COLUMN ' + name)
@@ -131,6 +135,9 @@ class HermesMigrationTests(unittest.TestCase):
             db = DashboardDB(path, roots=[Path(folder) / 'empty'])
             try:
                 cols = {r[1]: r[4] for r in db._connection.execute('PRAGMA table_info(history_snapshots)')}
+                indexes = {r[1] for r in db._connection.execute('PRAGMA index_list(history_snapshots)')}
+                self.assertTrue({'idx_history_hermes_task', 'idx_history_thread_prefix'} <= indexes)
+                self.assertFalse({'idx_history_task', 'idx_history_thread'} & indexes)
                 self.assertIn('source_kind', cols, 'old ledger must gain source_kind')
                 self.assertEqual(cols['source_kind'], "'codex'")
                 self.assertEqual(cols['api_call_count'], '1')

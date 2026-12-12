@@ -66,6 +66,7 @@ class Quote:
 
 OPENAI_RATES: Dict[str, Tuple[TokenRates, Optional[TokenRates]]] = {
     # User-selected flat estimate; official API pricing has a long-context surcharge.
+    "gpt-6.3-astra": (TokenRates(8.0, 0.4, 10.0, 40.0), None),
     "gpt-6.2-astra": (TokenRates(8.0, 0.4, 10.0, 40.0), None),
     "gpt-6.2-sol": (TokenRates(2.0, 0.1, 2.5, 10.0), None),
     # 1M context models use 272K input tokens as the tier boundary.
@@ -111,6 +112,8 @@ OPENAI_RATES: Dict[str, Tuple[TokenRates, Optional[TokenRates]]] = {
 }
 
 FLAT_RATE_NOTES = {
+    "gpt-6.3-astra": ("GPT-6.3 Astra uses standard rates and 30-minute cache writes at all context "
+                      "lengths in this catalog; official API long-context surcharges are not included."),
     "gpt-6.1-sol": SOL_FLAT_RATE_NOTE,
     "gpt-6.2-astra": GPT_62_FLAT_RATE_NOTE,
     "gpt-6.2-sol": GPT_62_FLAT_RATE_NOTE,
@@ -529,7 +532,8 @@ class PricingCatalog:
                 input_tokens=input_tokens, cached_input_tokens=cached_input_tokens,
                 cache_write_input_tokens=cache_write_input_tokens, output_tokens=output_tokens,
                 rate_band=band, source_url=OPENAI_PRICING_URL,
-                effective_at=("2026-11-18T00:00:00Z" if pricing_model in ("gpt-6.2-astra", "gpt-6.2-sol")
+                effective_at=("2026-12-11T00:00:00Z" if pricing_model == "gpt-6.3-astra"
+                              else "2026-11-18T00:00:00Z" if pricing_model in ("gpt-6.2-astra", "gpt-6.2-sol")
                               else f"{PRICING_REFERENCE_DATE}T00:00:00Z"),
                 note=FLAT_RATE_NOTES.get(pricing_model),
             )

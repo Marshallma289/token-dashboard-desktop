@@ -12,6 +12,39 @@ class PricingCatalogTests(unittest.TestCase):
     def setUp(self):
         self.pricing = PricingCatalog()
 
+    def test_upgrade_fills_missing_rates_once(self):
+        from unittest.mock import patch
+        from pricing import OPENAI_RATES
+        from tests.test_review_regressions import session, turn, usage, write_lines
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "usage.db"
+            models = ("gpt-6.1-terra", "gpt-6.3-astra")
+            events = [session()]
+            for model in (*models, "unknown-model", "gpt-6-sol"):
+                events.extend([turn(model, model), usage("thread-a", model, 1000)])
+            write_lines(root / "history.jsonl", events)
+            with patch.dict(OPENAI_RATES):
+                for model in models:
+                    del OPENAI_RATES[model]
+                db = DashboardDB(path, roots=[root])
+                try:
+                    db.scan()
+                    self.assertEqual(db.dashboard(0)["summary"]["unpriced_request_count"], 3)
+                finally:
+                    db.close()
+            db = DashboardDB(path, roots=[root])
+            try:
+                summary = db.dashboard(0)["summary"]
+                self.assertEqual(summary["unpriced_request_count"], 1)
+                self.assertEqual(summary["priced_request_count"], 3)
+                changes = db._connection.total_changes
+                db._fill_missing_openai_prices()
+                self.assertEqual(db._connection.total_changes, changes)
+            finally:
+                db.close()
+
     def test_gpt6_sol_and_luna_rates(self):
         sol = self.pricing.quote(
             "gpt-6-sol",
@@ -71,8 +104,9 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertIn("surcharges are not included", quote.note)
         self.assertAlmostEqual(quote.estimated_cost_usd, 0.730002, places=10)
 
-    def test_gpt_6_2_rates_are_flat_at_all_context_lengths(self):
+    def test_gpt_6_2_and_6_3_rates_are_flat_at_all_context_lengths(self):
         models = {
+            "gpt-6.3-astra": (8.0, 0.4, 10.0, 40.0),
             "gpt-6.2-astra": (8.0, 0.4, 10.0, 40.0),
             "gpt-6.2-sol": (2.0, 0.1, 2.5, 10.0),
         }

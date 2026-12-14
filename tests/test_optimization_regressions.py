@@ -384,7 +384,8 @@ class OptimizationRegressionTests(unittest.TestCase):
             db._connection.execute("UPDATE history_snapshots SET hermes_metadata='' WHERE source_kind='codex'")
             db._connection.commit()
             self.assertEqual(db.requests(days=0, source_identity="a" * 64)["total"], 0)
-            valid_ident = hashlib.sha256(str(hermes_db.resolve()).encode("utf-8")).hexdigest()
+            from hermes_source import resolve_hermes_paths
+            valid_ident = hashlib.sha256(str(resolve_hermes_paths(hermes_db)[0]).encode("utf-8")).hexdigest()
             res = db.requests(days=0, source_identity=valid_ident)
             self.assertEqual(res["total"], 1)
             self.assertEqual(res["data"][0]["source_kind"], "hermes")

@@ -52,6 +52,8 @@
     return /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/)/.test(value);
   }
 
+  const bytesNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+
   function bytesLabel(value) {
     const bytes = Number(value);
     if (!Number.isFinite(bytes) || bytes < 0) return '—';
@@ -63,7 +65,7 @@
       size /= 1024;
       unit += 1;
     }
-    return `${new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(size)} ${units[unit]}`;
+    return `${bytesNf.format(size)} ${units[unit]}`;
   }
 
   function currentDirectory() {

@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as _dt
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 import math
 from typing import Dict, Mapping, Optional, Tuple
 
@@ -19,6 +20,9 @@ DEEPSEEK_PRICING_URL = "https://api-docs.deepseek.com/quick_start/pricing/"
 QWEN_PRICING_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing"
 XIAOMI_PRICING_URL = "https://xiaomimimo.com"
 TOKENS_PER_MILLION = 1_000_000
+_DEC_ZERO = Decimal(0)
+_DEC_ONE = Decimal(1)
+_DEC_MILLION = Decimal(TOKENS_PER_MILLION)
 OPENAI_LONG_CONTEXT_THRESHOLD = 272_000
 SOL_FLAT_RATE_NOTE = ("GPT-6.1 Sol uses standard rates at all context lengths in this catalog; "
                       "official API long-context surcharges are not included.")
@@ -40,6 +44,35 @@ class TokenRates:
             self.cache_write * factor,
             self.output * factor,
         )
+
+
+@lru_cache(maxsize=256)
+def _decimal_rates(inp: float, cached: float, write: float, out: float) -> Tuple[Decimal, Decimal, Decimal, Decimal, Decimal]:
+    d_in = Decimal(str(inp))
+    d_cached = Decimal(str(cached))
+    d_write = Decimal(str(write))
+    d_out = Decimal(str(out))
+    d_save = d_in - d_cached if d_in > d_cached else _DEC_ZERO
+    return d_in, d_cached, d_write, d_out, d_save
+
+
+_INT_SCALE = 1_000_000  # 6 decimal places for exact integer rate math
+_INT_DENOM = TOKENS_PER_MILLION * _INT_SCALE  # Keep int for correctly rounded int/int true division
+
+
+@lru_cache(maxsize=256)
+def _scaled_rates(inp: float, cached: float, write: float, out: float):
+    d_in, d_cached, d_write, d_out, d_save = _decimal_rates(inp, cached, write, out)
+    scale = Decimal(_INT_SCALE)
+    s_in = d_in * scale
+    s_cached = d_cached * scale
+    s_write = d_write * scale
+    s_out = d_out * scale
+    s_save = d_save * scale
+    if (s_in == int(s_in) and s_cached == int(s_cached)
+            and s_write == int(s_write) and s_out == int(s_out)):
+        return (int(s_in), int(s_cached), int(s_write), int(s_out), int(s_save))
+    return None
 
 
 @dataclass(frozen=True)
@@ -162,6 +195,14 @@ FREE_PRICING_NOTE = "按免费计价，输入、输出及缓存费用均为 0。
 UNPRICED_MODELS: Dict[str, str] = {}
 
 
+@lru_cache(maxsize=512)
+def _canonical_model_str(raw: str) -> str:
+    value = raw.strip().casefold()
+    if value.startswith("models/"):
+        value = value[len("models/") :]
+    return MODEL_ALIASES.get(value, value)
+
+
 def _normalize_model(model: object) -> str:
     value = str(model or "").strip().casefold()
     if value.startswith("models/"):
@@ -170,8 +211,11 @@ def _normalize_model(model: object) -> str:
 
 
 def canonical_model(model: object) -> str:
-    normalized = _normalize_model(model)
-    return MODEL_ALIASES.get(normalized, normalized)
+    if isinstance(model, str):
+        return _canonical_model_str(model)
+    if model is None:
+        return ""
+    return _canonical_model_str(str(model))
 
 
 def _timestamp_utc(value: object) -> Optional[_dt.datetime]:
@@ -384,29 +428,72 @@ def _priced_quote(
     note: Optional[str] = None,
     snapshot_status: str = "priced",
 ) -> Quote:
-    counts = _usage_counts(
-        input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens
-    )
-    rate_values = {
-        "input": Decimal(str(rates.input)),
-        "cached_input": Decimal(str(rates.cached_input)),
-        "cache_write": Decimal(str(rates.cache_write)),
-        "output": Decimal(str(rates.output)),
-    }
-    multiplier_decimal = _decimal(multiplier, "cost multiplier")
-    breakdown_decimal = {
-        key: Decimal(count) * rate_values[key] / Decimal(TOKENS_PER_MILLION)
-        for key, count in counts.items()
-    }
-    before = sum(breakdown_decimal.values(), Decimal(0))
-    after = before * multiplier_decimal
-    cache_savings = (
-        Decimal(counts["cached_input"])
-        * max(Decimal(0), rate_values["input"] - rate_values["cached_input"])
-        / Decimal(TOKENS_PER_MILLION)
-    )
-    before_float = float(before)
-    after_float = float(after)
+    total_input = int(input_tokens or 0)
+    if total_input < 0:
+        total_input = 0
+    c_cached = int(cached_input_tokens or 0)
+    if c_cached < 0:
+        c_cached = 0
+    elif c_cached > total_input:
+        c_cached = total_input
+    rem = total_input - c_cached
+    c_write = int(cache_write_input_tokens or 0)
+    if c_write < 0:
+        c_write = 0
+    elif c_write > rem:
+        c_write = rem
+    c_in = rem - c_write
+    c_out = int(output_tokens or 0)
+    if c_out < 0:
+        c_out = 0
+
+    is_unit_mult = multiplier == 1 and not isinstance(multiplier, bool)
+    scaled = _scaled_rates(rates.input, rates.cached_input, rates.cache_write, rates.output) if is_unit_mult else None
+    if scaled is not None:
+        si, sc, sw, so, ss = scaled
+        ni = c_in * si
+        nc = c_cached * sc
+        nw = c_write * sw
+        no = c_out * so
+        ns = c_cached * ss
+        before_float = (ni + nc + nw + no) / _INT_DENOM
+        after_float = before_float
+        mult_float = 1.0
+        breakdown = {
+            "input": ni / _INT_DENOM,
+            "cached_input": nc / _INT_DENOM,
+            "cache_write": nw / _INT_DENOM,
+            "output": no / _INT_DENOM,
+        }
+        save_before = ns / _INT_DENOM
+        save_after = save_before
+    else:
+        d_in, d_cached, d_write, d_out, d_save = _decimal_rates(
+            rates.input, rates.cached_input, rates.cache_write, rates.output
+        )
+        multiplier_decimal = _DEC_ONE if is_unit_mult else _decimal(multiplier, "cost multiplier")
+
+        b_in = Decimal(c_in) * d_in / _DEC_MILLION if c_in and d_in else _DEC_ZERO
+        b_cached = Decimal(c_cached) * d_cached / _DEC_MILLION if c_cached and d_cached else _DEC_ZERO
+        b_write = Decimal(c_write) * d_write / _DEC_MILLION if c_write and d_write else _DEC_ZERO
+        b_out = Decimal(c_out) * d_out / _DEC_MILLION if c_out and d_out else _DEC_ZERO
+
+        before = b_in + b_cached + b_write + b_out
+        after = before if multiplier_decimal == _DEC_ONE else before * multiplier_decimal
+        cache_savings = Decimal(c_cached) * d_save / _DEC_MILLION if c_cached and d_save else _DEC_ZERO
+        cache_savings_after = cache_savings if multiplier_decimal == _DEC_ONE else cache_savings * multiplier_decimal
+
+        before_float = float(before)
+        after_float = float(after)
+        mult_float = 1.0 if multiplier_decimal == _DEC_ONE else float(multiplier_decimal)
+        breakdown = {
+            "input": float(b_in),
+            "cached_input": float(b_cached),
+            "cache_write": float(b_write),
+            "output": float(b_out),
+        }
+        save_before = float(cache_savings)
+        save_after = float(cache_savings_after)
     rates_snapshot = {
         "status": snapshot_status,
         "model": model,
@@ -417,7 +504,7 @@ def _priced_quote(
         "id": rule_id,
         "source": source_url,
         "effective_at": effective_at,
-        "multiplier": float(multiplier_decimal),
+        "multiplier": mult_float,
         "rate_band": rate_band,
         "note": note,
     }
@@ -430,12 +517,54 @@ def _priced_quote(
         note,
         before_float,
         after_float,
-        float(multiplier_decimal),
+        mult_float,
         rates_snapshot,
-        {key: float(value) for key, value in breakdown_decimal.items()},
-        float(cache_savings),
-        float(cache_savings * multiplier_decimal),
+        breakdown,
+        save_before,
+        save_after,
     )
+
+
+def compute_cost_breakdown(
+    rate_snapshot: Mapping[str, object],
+    input_tokens: int,
+    cached_input_tokens: int,
+    cache_write_input_tokens: int,
+    output_tokens: int,
+    *,
+    aggregate: bool = False,
+) -> Dict[str, Optional[float]]:
+    """Derive cost_breakdown_before_discount from a stored rate_snapshot and token counts."""
+    status = rate_snapshot.get("status")
+    if status == "unpriced" or not status or rate_snapshot.get("cost_origin") == "hermes_reported":
+        return {"input": None, "cached_input": None, "cache_write": None, "output": None}
+    if status == "free":
+        return {"input": 0.0, "cached_input": 0.0, "cache_write": 0.0, "output": 0.0}
+    try:
+        r_in = float(rate_snapshot["input"])  # type: ignore[arg-type]
+        r_cached = float(rate_snapshot["cached_input"])  # type: ignore[arg-type]
+        r_write = float(rate_snapshot["cache_write"])  # type: ignore[arg-type]
+        r_out = float(rate_snapshot["output"])  # type: ignore[arg-type]
+    except (KeyError, TypeError, ValueError):
+        return {}
+    inp = max(0, int(input_tokens or 0))
+    cached = max(0, int(cached_input_tokens or 0))
+    write = max(0, int(cache_write_input_tokens or 0))
+    out = max(0, int(output_tokens or 0))
+    if aggregate:
+        total_input = inp + cached + write
+    else:
+        total_input = inp
+    c_cached = min(total_input, cached)
+    c_write = min(total_input - c_cached, write)
+    c_in = total_input - c_cached - c_write
+    d_in, d_cached, d_write, d_out, _ = _decimal_rates(r_in, r_cached, r_write, r_out)
+    return {
+        "input": float(Decimal(c_in) * d_in / _DEC_MILLION) if c_in and d_in else 0.0,
+        "cached_input": float(Decimal(c_cached) * d_cached / _DEC_MILLION) if c_cached and d_cached else 0.0,
+        "cache_write": float(Decimal(c_write) * d_write / _DEC_MILLION) if c_write and d_write else 0.0,
+        "output": float(Decimal(out) * d_out / _DEC_MILLION) if out and d_out else 0.0,
+    }
 
 
 class PricingCatalog:
@@ -447,23 +576,33 @@ class PricingCatalog:
             rule["id"]: _timestamp_utc(rule["effective_at"])
             for rule in self.rules
         }
+        # Index rules by (provider, model) sorted newest effective_at first for O(1) lookup.
+        self._rules_index: Dict[Tuple[str, str], list[Tuple[_dt.datetime, Dict[str, object]]]] = {}
+        for rule in self.rules:
+            key = (str(rule["provider"]), str(rule["model"]))
+            self._rules_index.setdefault(key, []).append((self._rule_dates[rule["id"]], rule))
+        for entries in self._rules_index.values():
+            entries.sort(key=lambda item: item[0], reverse=True)
 
     def _select_rule(
         self, model: str, provider: object, timestamp: object
     ) -> Optional[Dict[str, object]]:
-        request_time = _timestamp_utc(timestamp)
-        if not model or request_time is None:
+        if not self.rules or not model:
             return None
         provider_id = str(provider).strip() if provider is not None else ""
-        for scope in ([provider_id, "*"] if provider_id and provider_id != "*" else ["*"]):
-            eligible = [
-                rule for rule in self.rules
-                if rule["provider"] == scope
-                and rule["model"] == model
-                and self._rule_dates[rule["id"]] <= request_time
-            ]
-            if eligible:
-                return max(eligible, key=lambda rule: self._rule_dates[rule["id"]])
+        scopes = (provider_id, "*") if provider_id and provider_id != "*" else ("*",)
+        request_time = None
+        for scope in scopes:
+            entries = self._rules_index.get((scope, model))
+            if not entries:
+                continue
+            if request_time is None:
+                request_time = _timestamp_utc(timestamp)
+                if request_time is None:
+                    return None
+            for effective_dt, rule in entries:
+                if effective_dt <= request_time:
+                    return rule
         return None
 
     def quote(
@@ -644,125 +783,134 @@ class PricingCatalog:
         )
 
     def metadata(self) -> Dict[str, object]:
-        models = [
-            {
-                "model": model,
-                "status": "priced",
-                "short_context": {
-                    "input": short.input,
-                    "cached_input": short.cached_input,
-                    "cache_write": short.cache_write,
-                    "output": short.output,
-                },
-                "long_context": (
-                    {
-                        "input": long.input,
-                        "cached_input": long.cached_input,
-                        "cache_write": long.cache_write,
-                        "output": long.output,
-                    }
-                    if long
-                    else None
-                ),
-                "source": OPENAI_PRICING_URL,
-                "note": FLAT_RATE_NOTES.get(model),
-            }
-            for model, (short, long) in OPENAI_RATES.items()
-        ]
-        models.extend(
-            {
-                "model": model,
-                "status": "priced",
-                "standard": {
-                    "input": rates.input,
-                    "cached_input": rates.cached_input,
-                    "cache_write": rates.cache_write,
-                    "output": rates.output,
-                },
-                "rate_band": "free",
-                "source": None,
-                "note": FREE_PRICING_NOTE,
-            }
-            for model, rates in FREE_RATES.items()
-        )
-        models.extend(
-            {
-                "model": model,
-                "status": "priced",
-                "off_peak": {
-                    "input": rates.input,
-                    "cached_input": rates.cached_input,
-                    "output": rates.output,
-                },
-                "peak": {
-                    "input": rates.input * 2,
-                    "cached_input": rates.cached_input * 2,
-                    "output": rates.output * 2,
-                },
-                "source": DEEPSEEK_PRICING_URL,
-            }
-            for model, rates in DEEPSEEK_RATES.items()
-        )
-        models.extend(
-            {
-                "model": model,
-                "status": "priced",
-                "standard": {
-                    "input": rates.input,
-                    "cached_input": rates.cached_input,
-                    "cache_write": rates.cache_write,
-                    "output": rates.output,
-                },
-                "source": QWEN_PRICING_URL,
-            }
-            for model, rates in QWEN_RATES.items()
-        )
-        models.extend(
-            {
-                "model": model,
-                "status": "priced",
-                "real_time": {
-                    "input": rates.input,
-                    "cached_input": rates.cached_input,
-                    "cache_write": rates.cache_write,
-                    "output": rates.output,
-                },
-                "source": XIAOMI_PRICING_URL,
-            }
-            for model, rates in XIAOMI_RATES.items()
-        )
-        models.extend(
-            {
-                "model": model,
-                "status": "unpriced",
-                "reason": reason,
-            }
-            for model, reason in UNPRICED_MODELS.items()
-        )
         return {
             "currency": "USD",
             "unit": "per_million_tokens",
             "reference_date": PRICING_REFERENCE_DATE,
             "is_estimate": True,
-            "sources": [
-                OPENAI_PRICING_URL,
-                DEEPSEEK_PRICING_URL,
-                QWEN_PRICING_URL,
-                XIAOMI_PRICING_URL,
-            ],
-            "models": models,
+            "sources": list(_STATIC_METADATA_SOURCES),
+            "models": list(_STATIC_METADATA_MODELS),
             "rules": [dict(rule) for rule in self.rules],
-            "notes": [
-                "OpenAI input, cached input, and cache write tokens are treated as mutually exclusive input classes.",
-                "OpenAI models with long-context rates switch when input tokens exceed 272000.",
-                "DeepSeek peak hours are 01:00-04:00 and 06:00-10:00 UTC on weekdays; other times use off-peak rates.",
-                "DeepSeek Chinese public-holiday exceptions are not inferred from rollout logs; weekday peak windows are applied literally.",
-                "Qwen pricing uses Alibaba Cloud Model Studio international rates because rollout logs do not record a deployment region.",
-                "Xiaomi MiMo cache-write input tokens are estimated at ordinary input rates because no separate cache-write rate is published in the pricing table.",
-                "Built-in reference prices match by model name; configured provider/model rules override them.",
-                "Estimates use current published reference rates applied to historical token usage and are not billing statements.",
-            ],
+            "notes": list(_STATIC_METADATA_NOTES),
         }
+
+
+def _build_static_metadata_models() -> tuple[Dict[str, object], ...]:
+    models: List[Dict[str, object]] = [
+        {
+            "model": model,
+            "status": "priced",
+            "short_context": {
+                "input": short.input,
+                "cached_input": short.cached_input,
+                "cache_write": short.cache_write,
+                "output": short.output,
+            },
+            "long_context": (
+                {
+                    "input": long.input,
+                    "cached_input": long.cached_input,
+                    "cache_write": long.cache_write,
+                    "output": long.output,
+                }
+                if long
+                else None
+            ),
+            "source": OPENAI_PRICING_URL,
+            "note": FLAT_RATE_NOTES.get(model),
+        }
+        for model, (short, long) in OPENAI_RATES.items()
+    ]
+    models.extend(
+        {
+            "model": model,
+            "status": "priced",
+            "standard": {
+                "input": rates.input,
+                "cached_input": rates.cached_input,
+                "cache_write": rates.cache_write,
+                "output": rates.output,
+            },
+            "rate_band": "free",
+            "source": None,
+            "note": FREE_PRICING_NOTE,
+        }
+        for model, rates in FREE_RATES.items()
+    )
+    models.extend(
+        {
+            "model": model,
+            "status": "priced",
+            "off_peak": {
+                "input": rates.input,
+                "cached_input": rates.cached_input,
+                "output": rates.output,
+            },
+            "peak": {
+                "input": rates.input * 2,
+                "cached_input": rates.cached_input * 2,
+                "output": rates.output * 2,
+            },
+            "source": DEEPSEEK_PRICING_URL,
+        }
+        for model, rates in DEEPSEEK_RATES.items()
+    )
+    models.extend(
+        {
+            "model": model,
+            "status": "priced",
+            "standard": {
+                "input": rates.input,
+                "cached_input": rates.cached_input,
+                "cache_write": rates.cache_write,
+                "output": rates.output,
+            },
+            "source": QWEN_PRICING_URL,
+        }
+        for model, rates in QWEN_RATES.items()
+    )
+    models.extend(
+        {
+            "model": model,
+            "status": "priced",
+            "real_time": {
+                "input": rates.input,
+                "cached_input": rates.cached_input,
+                "cache_write": rates.cache_write,
+                "output": rates.output,
+            },
+            "source": XIAOMI_PRICING_URL,
+        }
+        for model, rates in XIAOMI_RATES.items()
+    )
+    models.extend(
+        {
+            "model": model,
+            "status": "unpriced",
+            "reason": reason,
+        }
+        for model, reason in UNPRICED_MODELS.items()
+    )
+    return tuple(models)
+
+
+_STATIC_METADATA_SOURCES = (
+    OPENAI_PRICING_URL,
+    DEEPSEEK_PRICING_URL,
+    QWEN_PRICING_URL,
+    XIAOMI_PRICING_URL,
+)
+_STATIC_METADATA_MODELS = _build_static_metadata_models()
+_STATIC_METADATA_NOTES = (
+    "OpenAI input, cached input, and cache write tokens are treated as mutually exclusive input classes.",
+    "OpenAI models with long-context rates switch when input tokens exceed 272000.",
+    "DeepSeek peak hours are 01:00-04:00 and 06:00-10:00 UTC on weekdays; other times use off-peak rates.",
+    "DeepSeek Chinese public-holiday exceptions are not inferred from rollout logs; weekday peak windows are applied literally.",
+    "Qwen pricing uses Alibaba Cloud Model Studio international rates because rollout logs do not record a deployment region.",
+    "Xiaomi MiMo cache-write input tokens are estimated at ordinary input rates because no separate cache-write rate is published in the pricing table.",
+    "Built-in reference prices match by model name; configured provider/model rules override them.",
+    "Estimates use current published reference rates applied to historical token usage and are not billing statements.",
+)
 
 
 DEFAULT_PRICING = PricingCatalog()

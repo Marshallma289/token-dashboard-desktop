@@ -161,13 +161,13 @@ def _portable_scope(files):
 def _pack(files, manifest):
     _validate_files({name: len(data) for name, data in files.items()})
     sink = io.BytesIO()
-    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=False) as archive:
+    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=False) as archive:
         for name, data in [("manifest.json", _json(manifest)),
                            *(("files/" + name, files[name]) for name in sorted(files))]:
             entry = zipfile.ZipInfo(name)
             entry.create_system = 3
             entry.external_attr = (stat.S_IFREG | 0o600) << 16
-            archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
+            archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
     return sink.getvalue()
 
 

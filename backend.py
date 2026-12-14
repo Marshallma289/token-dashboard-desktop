@@ -10,8 +10,12 @@ copied next to the dashboard web assets and run without a package manager.
 from __future__ import annotations
 
 import argparse
+import bisect
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import csv
 import datetime as _dt
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -34,7 +38,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pricing import PricingCatalog, canonical_model, validate_pricing_rules
+from pricing import PricingCatalog, canonical_model, compute_cost_breakdown, validate_pricing_rules
 from skills_service import MAX_BODY, InvalidSkillsRequest, SkillsService, SkillsSyncConflict, local_data_dir
 
 
@@ -237,37 +241,63 @@ def parse_usage(value: Any) -> Optional[Usage]:
     total a second time.
     """
 
-    usage = _as_dict(value)
-    if not usage:
+    if type(value) is not dict or not value:
         return None
-    input_tokens = _as_int(_first(usage, "input_tokens", "prompt_tokens", "prompt_token_count"))
-    output_tokens = _as_int(_first(usage, "output_tokens", "completion_tokens", "completion_token_count"))
-    cache_read_names = (
-        "cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens", "cached_tokens",
-    )
-    cache_write_names = (
-        "cache_write_input_tokens", "cache_creation_input_tokens", "cache_write_tokens",
-    )
-    cached_value = _first(usage, *cache_read_names)
-    cache_write_value = _first(usage, *cache_write_names)
-    cached = _as_int(cached_value)
-    cache_write = _as_int(cache_write_value)
-    reasoning = _as_int(_first(usage, "reasoning_output_tokens", "reasoning_tokens"))
-    total = _as_int(_first(usage, "total_tokens", "total_token_count", "tokens"))
+    get = value.get
 
-    fields = (input_tokens, output_tokens, cached, cache_write, reasoning, total)
-    if not any(value is not None for value in fields):
+    # Fast path for standard Codex/OpenAI usage dictionaries with integer counts.
+    raw_in = get("input_tokens")
+    if raw_in is None:
+        raw_in = get("prompt_tokens")
+        if raw_in is None:
+            raw_in = get("prompt_token_count")
+    input_tokens = (raw_in if raw_in >= 0 else 0) if type(raw_in) is int else (_as_int(raw_in) if raw_in is not None else None)
+
+    raw_out = get("output_tokens")
+    if raw_out is None:
+        raw_out = get("completion_tokens")
+        if raw_out is None:
+            raw_out = get("completion_token_count")
+    output_tokens = (raw_out if raw_out >= 0 else 0) if type(raw_out) is int else (_as_int(raw_out) if raw_out is not None else None)
+
+    cached_value = get("cached_input_tokens")
+    if cached_value is None:
+        cached_value = get("cache_read_input_tokens")
+        if cached_value is None:
+            cached_value = get("cache_read_tokens")
+            if cached_value is None:
+                cached_value = get("cached_tokens")
+    cached = (cached_value if cached_value >= 0 else 0) if type(cached_value) is int else (_as_int(cached_value) if cached_value is not None else None)
+
+    cache_write_value = get("cache_write_input_tokens")
+    if cache_write_value is None:
+        cache_write_value = get("cache_creation_input_tokens")
+        if cache_write_value is None:
+            cache_write_value = get("cache_write_tokens")
+    cache_write = (cache_write_value if cache_write_value >= 0 else 0) if type(cache_write_value) is int else (_as_int(cache_write_value) if cache_write_value is not None else None)
+
+    raw_reason = get("reasoning_output_tokens")
+    if raw_reason is None:
+        raw_reason = get("reasoning_tokens")
+    reasoning = (raw_reason if raw_reason >= 0 else 0) if type(raw_reason) is int else (_as_int(raw_reason) if raw_reason is not None else None)
+
+    raw_total = get("total_tokens")
+    if raw_total is None:
+        raw_total = get("total_token_count")
+        if raw_total is None:
+            raw_total = get("tokens")
+    total = (raw_total if raw_total >= 0 else 0) if type(raw_total) is int else (_as_int(raw_total) if raw_total is not None else None)
+
+    if (input_tokens is None and output_tokens is None and cached is None
+            and cache_write is None and reasoning is None and total is None):
         return None
-    input_tokens = input_tokens or 0
-    output_tokens = output_tokens or 0
-    cached = cached or 0
-    cache_write = cache_write or 0
-    reasoning = reasoning or 0
+    i_tok = input_tokens or 0
+    o_tok = output_tokens or 0
     # The service reports the provider's total when available.  Legacy
     # records occasionally omit it; input + output is the least surprising
     # fallback because cache/reasoning fields are subsets.
-    total = total if total is not None else input_tokens + output_tokens
-    return Usage(input_tokens, output_tokens, cached, cache_write, reasoning, total,
+    t_tok = total if total is not None else i_tok + o_tok
+    return Usage(i_tok, o_tok, cached or 0, cache_write or 0, reasoning or 0, t_tok,
                  cached_value is not None, cache_write_value is not None)
 
 
@@ -275,60 +305,94 @@ class ProviderCatalog:
     """Resolve provider ids to safe display labels and filter aliases."""
 
     def __init__(self, config_path: Optional[Path] = None) -> None:
-        self.labels: Dict[str, str] = {}
-        self.alias_to_provider: Dict[str, str] = {}
+        self._lock = threading.RLock()
+        self.labels: Dict[str, str] = {"openai": "OpenAI 官方"}
+        self.alias_to_provider: Dict[str, str] = {"openai": "openai", "OpenAI 官方".casefold(): "openai"}
         self.config_path = Path(config_path) if config_path else DEFAULT_PROVIDER_CONFIG
+        self._stat_signature: Optional[Tuple[Any, ...]] = None
+        self._reload_gen: int = 0
         self.reload()
 
-    def reload(self) -> None:
-        # Rebuild aliases from disk on every dashboard query.  This makes a
-        # providers.json rename visible immediately and prevents labels that
-        # were removed from the file from lingering in a long-running app.
-        self.labels = {"openai": "OpenAI 官方"}
-        self.alias_to_provider = {"openai": "openai", "OpenAI 官方".casefold(): "openai"}
+    def _current_stat_signature(self) -> Tuple[Any, ...]:
         path = self.config_path
-        if not path or not path.exists():
-            return
+        if not path:
+            return (None,)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return
-        if not isinstance(data, dict):
-            return
-        aliases = data.get("aliases") if isinstance(data.get("aliases"), dict) else {}
-        providers = data.get("providers") if isinstance(data.get("providers"), dict) else {}
-        # Both {"provider-id": "Display name"} and a nested providers map
-        # are accepted, making providers.json easy to edit by hand.
-        merged: Dict[str, Any] = {}
-        merged.update(providers)
-        merged.update(aliases)
-        for provider, value in merged.items():
-            provider_id = str(provider).strip()
-            if not provider_id:
-                continue
-            label: Optional[str] = None
-            if isinstance(value, str):
-                label = value.strip()
-            elif isinstance(value, dict):
-                label_value = _first(value, "display_name", "displayName", "label", "name")
-                if label_value is not None:
-                    label = str(label_value).strip()
-            if label:
-                self.labels[provider_id] = label
-                self.alias_to_provider[provider_id.casefold()] = provider_id
-                self.alias_to_provider[label.casefold()] = provider_id
+            st = path.stat()
+            return (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (str(path), None)
+
+    def reload(self) -> None:
+        # Rebuild aliases from disk whenever providers.json changes. Build the
+        # full mapping locally outside the lock, then verify both reload
+        # generation and file signature before publishing so a delayed reload
+        # can never overwrite a newer publication, while readers stay lock-free.
+        path = self.config_path
+        sig = self._current_stat_signature()
+        with self._lock:
+            if sig == self._stat_signature and self.labels:
+                return
+            start_gen = self._reload_gen
+        new_labels: Dict[str, str] = {"openai": "OpenAI 官方"}
+        new_aliases: Dict[str, str] = {"openai": "openai", "OpenAI 官方".casefold(): "openai"}
+        cache_sig: Optional[Tuple[Any, ...]] = sig
+        if len(sig) >= 3 and path is not None:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                # Do not poison _stat_signature on transient read/parse errors;
+                # fall back to defaults cleanly if no valid config is loaded yet.
+                with self._lock:
+                    if self._stat_signature is None and self._reload_gen == start_gen:
+                        self.labels = new_labels
+                        self.alias_to_provider = new_aliases
+                return
+            if isinstance(data, dict):
+                aliases = data.get("aliases") if isinstance(data.get("aliases"), dict) else {}
+                providers = data.get("providers") if isinstance(data.get("providers"), dict) else {}
+                # Both {"provider-id": "Display name"} and a nested providers map
+                # are accepted, making providers.json easy to edit by hand.
+                merged: Dict[str, Any] = {}
+                merged.update(providers)
+                merged.update(aliases)
+                for provider, value in merged.items():
+                    provider_id = str(provider).strip()
+                    if not provider_id:
+                        continue
+                    label: Optional[str] = None
+                    if isinstance(value, str):
+                        label = value.strip()
+                    elif isinstance(value, dict):
+                        label_value = _first(value, "display_name", "displayName", "label", "name")
+                        if label_value is not None:
+                            label = str(label_value).strip()
+                    if label:
+                        new_labels[provider_id] = label
+                        new_aliases[provider_id.casefold()] = provider_id
+                        new_aliases[label.casefold()] = provider_id
+        after_sig = self._current_stat_signature()
+        with self._lock:
+            if self._reload_gen != start_gen or after_sig != sig:
+                return
+            self.labels = new_labels
+            self.alias_to_provider = new_aliases
+            self._stat_signature = cache_sig
+            self._reload_gen += 1
 
     def label(self, provider: Any) -> str:
         provider_id = str(provider or "unknown").strip() or "unknown"
         if provider_id.casefold() == "openai":
             return "OpenAI 官方"
-        return self.labels.get(provider_id, provider_id)
+        labels = self.labels
+        return labels.get(provider_id, provider_id)
 
     def resolve(self, value: Optional[str]) -> Optional[List[str]]:
         if value is None or not str(value).strip():
             return None
         text = str(value).strip()
-        resolved = self.alias_to_provider.get(text.casefold())
+        aliases = self.alias_to_provider
+        resolved = aliases.get(text.casefold())
         return [resolved or text]
 
 
@@ -396,17 +460,23 @@ class _RequestTimer:
 
     @staticmethod
     def _timestamp(value: Any) -> Optional[float]:
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, (int, float)):
-            return float(value) * 1000 if math.isfinite(value) else None
-        if isinstance(value, str):
+        t = type(value)
+        if t is str:
             try:
-                instant = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                instant = _dt.datetime.fromisoformat(value)
                 if instant.tzinfo is not None:
                     return round(instant.timestamp() * 1000, 3)
             except (ValueError, OverflowError, OSError):
-                pass
+                if "Z" in value:
+                    try:
+                        instant = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                        if instant.tzinfo is not None:
+                            return round(instant.timestamp() * 1000, 3)
+                    except (ValueError, OverflowError, OSError):
+                        pass
+            return None
+        if t is int or t is float:
+            return float(value) * 1000 if math.isfinite(value) else None
         return None
 
     @staticmethod
@@ -439,69 +509,88 @@ class _RequestTimer:
                               round(output * 1000 / duration, 6) if reason is None else None))
         return result
 
-    def observe(self, line: int, event: Mapping[str, Any]) -> None:
+    def observe(self, line: int, event: Mapping[str, Any], parsed_usage: Optional[Usage] = None) -> None:
         kind = event.get("type")
-        payload = _as_dict(event.get("payload"))
-        sub = str(payload.get("type") or "")
+        payload = event.get("payload")
+        if type(payload) is not dict:
+            payload = {}
+        sub = payload.get("type") or ""
+        if type(sub) is not str:
+            sub = str(sub)
         at = self._timestamp(event.get("timestamp"))
         if kind == "session_meta":
-            self.owner = str(_first(payload, "id", "thread_id", "session_id") or "")
+            self.owner = str(payload.get("id") or payload.get("thread_id") or payload.get("session_id") or "")
             self.windows.pop(self.owner, None)
             return
+        p_tid = payload.get("thread_id")
+        if p_tid is None:
+            p_tid = payload.get("threadId")
         if kind == "turn_context" or (kind == "event_msg" and sub == "thread_settings_applied"):
-            self.owner = str(_first(payload, "thread_id", "threadId") or self.owner)
-        owner = str(_first(payload, "thread_id", "threadId") or self.owner)
+            if p_tid is not None:
+                self.owner = str(p_tid)
+        owner = str(p_tid) if p_tid is not None else self.owner
         if not self.owner and owner:
             # A truncated log can still explicitly identify its stream owner.
             self.windows.setdefault(owner, self._window(self.owner))
             self.owner = owner
-        window = self._window(owner)
-        if kind == "compacted" or (kind == "event_msg" and sub in ("context_compacted", "compacted")):
-            self._abandon("compaction", owner)
-            self._reset_output(window)
-            window.update(compaction=True, boundary=None)
-        elif kind == "event_msg" and sub in ("task_started", "turn_aborted"):
-            if sub == "turn_aborted":
-                self._abandon("interrupted_request", owner)
-            self._reset_output(window)
-            if at is not None:
-                window["boundary"] = max(window["boundary"] if window["boundary"] is not None else at, at)
-        elif kind == "turn_context" or (kind == "response_item" and sub == "message"
-                                         and payload.get("role") in ("user", "developer")):
-            if at is not None:
-                window["boundary"] = max(window["boundary"] if window["boundary"] is not None else at, at)
-        elif kind == "response_item" and sub.endswith("_output"):
-            if at is not None:
-                window["boundary"] = max(window["boundary"] if window["boundary"] is not None else at, at)
-                if window["has_output"]:
-                    window["tool_after"] = at
-        elif kind == "response_item" and (sub == "reasoning" or sub.endswith("_call")
-                or (sub == "message" and payload.get("role") == "assistant")):
-            # Final response items can trail their token_count in one flush.
-            if not window["has_output"] and at is not None and window["last_count"] is not None \
-                    and 0 <= at - window["last_count"] <= 100:
+        window = self.windows.get(owner)
+        if window is None:
+            window = self._window(owner)
+        if kind == "response_item":
+            if sub == "message":
+                role = payload.get("role")
+                if role in ("user", "developer"):
+                    if at is not None:
+                        b = window["boundary"]
+                        if b is None or at > b:
+                            window["boundary"] = at
+                    return
+                if role != "assistant":
+                    return
+                is_assistant_out = True
+            elif sub == "reasoning" or sub.endswith("_call"):
+                is_assistant_out = True
+            elif sub.endswith("_output"):
+                if at is not None:
+                    b = window["boundary"]
+                    if b is None or at > b:
+                        window["boundary"] = at
+                    if window["has_output"]:
+                        window["tool_after"] = at
                 return
-            if not window["has_output"] and at is not None and window["last_usage"] is not None \
-                    and 0 <= at - window["last_usage"] <= 100:
+            else:
                 return
-            if not self.modern and window["has_output"] and window["tool_after"] is not None:
-                # Two model calls preceded one delayed legacy counter. Their
-                # usage cannot be assigned safely; never include the tool wait.
-                window["legacy_overlap"] = True
-            if not window["has_output"]:
-                window["start"] = window["boundary"]
-            window.update(has_output=True, last_output=at, tool_after=None)
-        elif kind == "token_usage_record":
+            if is_assistant_out:
+                # Final response items can trail their token_count in one flush.
+                if not window["has_output"] and at is not None:
+                    lc = window["last_count"]
+                    if lc is not None and 0 <= at - lc <= 100:
+                        return
+                    lu = window["last_usage"]
+                    if lu is not None and 0 <= at - lu <= 100:
+                        return
+                if not self.modern and window["has_output"] and window["tool_after"] is not None:
+                    window["legacy_overlap"] = True
+                if not window["has_output"]:
+                    window["start"] = window["boundary"]
+                window["has_output"] = True
+                window["last_output"] = at
+                window["tool_after"] = None
+            return
+        if kind == "token_usage_record":
             self.modern = True
-            usage = parse_usage(payload.get("usage") or event.get("usage"))
+            usage = parsed_usage if parsed_usage is not None else parse_usage(payload.get("usage") or event.get("usage"))
             if usage is None:
                 return
-            response = _first(payload, "response_id", "responseId") or event.get("response_id")
-            identity = (owner, str(response or ""), self._signature(usage))
-            response_key = (owner, str(response or ""))
+            response = payload.get("response_id")
+            if response is None:
+                response = payload.get("responseId")
+                if response is None:
+                    response = event.get("response_id")
+            resp_str = str(response or "")
+            identity = (owner, resp_str, (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens))
+            response_key = (owner, resp_str)
             if response and response_key in self.responses and self.responses[response_key] != identity:
-                # A replayed/corrected snapshot is still the same request.
-                # An altered signature cannot consume a later output window.
                 self.timings[line] = self._excluded("usage_signature_mismatch")
                 return
             if response:
@@ -509,7 +598,6 @@ class _RequestTimer:
             if response and identity in self.matched:
                 self.timings[line] = self.matched[identity]
             else:
-                # Duplicate response snapshots cannot move a request's end.
                 identity = identity if response else (*identity, line)
                 candidate = self.pending.get(identity)
                 if candidate is None:
@@ -518,13 +606,37 @@ class _RequestTimer:
                         "has_output": window["has_output"], "usage": usage,
                         "compaction": window["compaction"],
                     }
-                    # Usage completes this model output window. Its delayed
-                    # token_count must not reset a later request's outputs.
                     self._reset_output(window)
                     window["last_usage"] = at
                 candidate["lines"].append(line)
-        elif kind == "event_msg" and sub == "token_count":
-            self._finish(line, at, payload)
+            return
+        if kind == "event_msg":
+            if sub == "token_count":
+                self._finish(line, at, payload)
+            elif sub in ("task_started", "turn_aborted"):
+                if sub == "turn_aborted":
+                    self._abandon("interrupted_request", owner)
+                self._reset_output(window)
+                if at is not None:
+                    b = window["boundary"]
+                    if b is None or at > b:
+                        window["boundary"] = at
+            elif sub in ("context_compacted", "compacted"):
+                self._abandon("compaction", owner)
+                self._reset_output(window)
+                window["compaction"] = True
+                window["boundary"] = None
+            return
+        if kind == "turn_context":
+            if at is not None:
+                b = window["boundary"]
+                if b is None or at > b:
+                    window["boundary"] = at
+        elif kind == "compacted":
+            self._abandon("compaction", owner)
+            self._reset_output(window)
+            window["compaction"] = True
+            window["boundary"] = None
 
     def _abandon(self, reason: str, owner: str) -> None:
         for identity, candidate in list(self.pending.items()):
@@ -535,72 +647,93 @@ class _RequestTimer:
             del self.pending[identity]
 
     def _finish(self, line: int, at: Optional[float], payload: Mapping[str, Any]) -> None:
-        info = _as_dict(payload.get("info"))
+        info = payload.get("info")
+        if type(info) is not dict:
+            return
         last_usage_value = info.get("last_token_usage")
+        total_usage_value = info.get("total_token_usage")
+        owner_val = payload.get("thread_id")
+        if owner_val is None:
+            owner_val = payload.get("threadId")
+        owner = str(owner_val) if owner_val is not None else self.owner
+        # Fast duplicate check before parsing usage objects when total_token_usage is present.
+        snapshot = (last_usage_value, total_usage_value)
+        if total_usage_value is not None and self.last_snapshot.get(owner) == snapshot:
+            if parse_usage(total_usage_value) is not None:
+                return
         last_usage = parse_usage(last_usage_value)
-        usage = last_usage or parse_usage(info.get("usage"))
-        total = parse_usage(info.get("total_token_usage"))
+        usage = last_usage if last_usage is not None else parse_usage(info.get("usage"))
+        # Only parse total_token_usage when needed (cumulative fallback or total_usage_value present for dedupe).
+        total = parse_usage(total_usage_value) if (usage is None or (total_usage_value is not None and not self.modern)) else (
+            Usage(0, 0, 0, 0, 0, 0) if (type(total_usage_value) is dict and total_usage_value) else None
+        )
         if usage is None and total is None:
+            return
+        if total is not None and self.last_snapshot.get(owner) == snapshot:
             return
         # Context values are useful only when this event includes the
         # per-request usage snapshot. A cumulative fallback cannot identify
         # which request occupied the window.
         context_snapshot = None
-        context_input = _nonnegative_integer(_as_dict(last_usage_value).get("input_tokens"))
-        context_window = _nonnegative_integer(info.get("model_context_window"))
-        if last_usage is not None and context_input is not None:
-            observed_at = None
-            if at is not None:
-                try:
-                    observed_at = _dt.datetime.fromtimestamp(
-                        at / 1000, tz=_dt.timezone.utc).isoformat()
-                except (OverflowError, OSError, ValueError):
-                    pass
-            context_snapshot = {
-                "context_window_tokens": context_window,
-                "context_input_tokens": context_input,
-                "context_observed_at": observed_at,
-            }
-        owner = str(_first(payload, "thread_id", "threadId") or self.owner)
-        window = self._window(owner)
-        # Identical cumulative snapshots are telemetry duplicates, not requests.
-        snapshot = json.dumps([info.get("last_token_usage"), info.get("total_token_usage")], sort_keys=True)
-        if total is not None and self.last_snapshot.get(owner) == snapshot:
-            return
+        if last_usage is not None:
+            context_input = _nonnegative_integer(last_usage_value.get("input_tokens")) if type(last_usage_value) is dict else None
+            if context_input is not None:
+                context_window = _nonnegative_integer(info.get("model_context_window"))
+                observed_at = None
+                if at is not None:
+                    try:
+                        observed_at = _dt.datetime.fromtimestamp(
+                            at / 1000, tz=_dt.timezone.utc).isoformat()
+                    except (OverflowError, OSError, ValueError):
+                        pass
+                context_snapshot = {
+                    "context_window_tokens": context_window,
+                    "context_input_tokens": context_input,
+                    "context_observed_at": observed_at,
+                }
+        window = self.windows.get(owner)
+        if window is None:
+            window = self._window(owner)
         self.last_snapshot[owner] = snapshot
         previous = self.totals.get(owner)
-        if total is not None:
+        if total is not None and (usage is None or not self.modern):
             self.totals[owner] = total
         reason = None
         if usage is None:
             if previous is None or total.total_tokens <= previous.total_tokens:
                 reason = "missing_cumulative_baseline"
             else:
-                usage = Usage(*(max(0, getattr(total, key) - getattr(previous, key))
-                                for key in ("input_tokens", "output_tokens", "cached_input_tokens",
-                                            "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens")))
-        matches = [(identity, candidate) for identity, candidate in self.pending.items()
-                   if identity[0] == owner and usage is not None
-                   and self._signature(candidate["usage"]) == self._signature(usage)]
-        if len(matches) == 1 and reason is None:
-            identity, candidate = matches[0]
-            timing = self._estimate(candidate["start"], candidate["end"], usage.output_tokens,
-                                    "token_usage_record", candidate["has_output"],
-                                    "compaction" if candidate["compaction"] else None)
-            self.matched[identity] = timing
-            for usage_line in candidate["lines"]:
-                self.timings[usage_line] = timing
-                if context_snapshot is not None:
-                    self.contexts[usage_line] = context_snapshot
-            del self.pending[identity]
-        for identity, candidate in self.pending.items():
-            if identity[0] != owner:
-                continue
-            if len(matches) == 1 and identity == matches[0][0] and reason is None:
-                continue
-            exclusion = reason or ("ambiguous_usage_match" if len(matches) > 1 else "usage_signature_mismatch")
-            for usage_line in candidate["lines"]:
-                self.timings[usage_line] = self._excluded(exclusion)
+                usage = Usage(
+                    max(0, total.input_tokens - previous.input_tokens),
+                    max(0, total.output_tokens - previous.output_tokens),
+                    max(0, total.cached_input_tokens - previous.cached_input_tokens),
+                    max(0, total.cache_write_input_tokens - previous.cache_write_input_tokens),
+                    max(0, total.reasoning_output_tokens - previous.reasoning_output_tokens),
+                    max(0, total.total_tokens - previous.total_tokens),
+                )
+        if self.pending:
+            usage_sig = (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) if usage is not None else None
+            matches = [(identity, candidate) for identity, candidate in self.pending.items()
+                       if identity[0] == owner and usage_sig is not None and identity[2] == usage_sig]
+            if len(matches) == 1 and reason is None:
+                identity, candidate = matches[0]
+                timing = self._estimate(candidate["start"], candidate["end"], usage.output_tokens,
+                                        "token_usage_record", candidate["has_output"],
+                                        "compaction" if candidate["compaction"] else None)
+                self.matched[identity] = timing
+                for usage_line in candidate["lines"]:
+                    self.timings[usage_line] = timing
+                    if context_snapshot is not None:
+                        self.contexts[usage_line] = context_snapshot
+                del self.pending[identity]
+            for identity, candidate in self.pending.items():
+                if identity[0] != owner:
+                    continue
+                if len(matches) == 1 and identity == matches[0][0] and reason is None:
+                    continue
+                exclusion = reason or ("ambiguous_usage_match" if len(matches) > 1 else "usage_signature_mismatch")
+                for usage_line in candidate["lines"]:
+                    self.timings[usage_line] = self._excluded(exclusion)
         if not self.modern:
             if context_snapshot is not None:
                 self.contexts[line] = context_snapshot
@@ -612,7 +745,9 @@ class _RequestTimer:
                 "interrupted_request" if window["legacy_overlap"] else reason)
             self._reset_output(window)
         if at is not None:
-            window["boundary"] = max(window["boundary"] if window["boundary"] is not None else at, at)
+            b = window["boundary"]
+            if b is None or at > b:
+                window["boundary"] = at
         window["last_count"] = at
 
 
@@ -734,50 +869,89 @@ class RolloutParser:
         self._prefix = None
         self._compare_prefix_size = 0
 
+    _READ_CHUNK_BYTES = 262144
+    _RELEVANT_EVENT_TYPES = frozenset({
+        "session_meta", "turn_context", "event_msg",
+        "response_item", "token_usage_record", "compacted",
+    })
+
     def _iter_json(self, path: Path) -> Iterator[Tuple[int, Dict[str, Any]]]:
         prefix = self._prefix
+        loads = json.loads
         try:
-            # Both schema detection and parsing read the same byte prefix.
-            # A writer may append indefinitely; committed lines in this prefix
-            # must remain usable without chasing a moving EOF.
+            # Stream in bounded chunks so large logs stay within a small memory
+            # budget while still avoiding per-line read/hash/decode overhead.
             with path.open("rb") as handle:
                 opened = os.fstat(handle.fileno())
                 if (opened.st_dev, opened.st_ino) != self._read_identity:
                     self._read_failed = True
                     return
                 remaining = self._read_limit
+                if remaining <= 0:
+                    return
+                compare_left = prefix.compare_size if (prefix is not None and prefix.compare_size > 0) else 0
+                compare_hasher = hashlib.sha256() if compare_left > 0 else None
                 line_number = 0
+                carry = b""
+                chunk_size = self._READ_CHUNK_BYTES
                 while remaining > 0:
-                    raw = handle.readline(remaining)
-                    if not raw:
+                    chunk = handle.read(chunk_size if remaining > chunk_size else remaining)
+                    if not chunk:
                         self._read_failed = True
                         break
-                    remaining -= len(raw)
-                    line_number += 1
+                    remaining -= len(chunk)
                     if prefix is not None:
-                        prefix.digest.update(raw)
-                        prefix.lines = line_number
-                        if self._read_limit - remaining == prefix.compare_size:
-                            prefix.compared_digest = prefix.digest.digest()
-                    if not raw.endswith(b"\n"):
-                        self._unterminated_line = line_number
-                    line = raw.decode("utf-8", errors="replace")
-                    if not line.strip():
+                        prefix.digest.update(chunk)
+                        if compare_hasher is not None and compare_left > 0:
+                            if len(chunk) <= compare_left:
+                                compare_hasher.update(chunk)
+                                compare_left -= len(chunk)
+                            else:
+                                compare_hasher.update(chunk[:compare_left])
+                                compare_left = 0
+                            if compare_left == 0:
+                                prefix.compared_digest = compare_hasher.digest()
+                    buf = carry + chunk if carry else chunk
+                    last_nl = buf.rfind(b"\n")
+                    if last_nl == -1:
+                        carry = buf
                         continue
-                    try:
-                        value = json.loads(line)
-                    except (ValueError, TypeError):
-                        # A non-newline-terminated tail is commonly a record
-                        # still being written; retry it on the next scan.
-                        if line.endswith(("\n", "\r")):
+                    complete = buf[:last_nl]
+                    carry = buf[last_nl + 1:]
+                    for line in complete.decode("utf-8", errors="replace").split("\n"):
+                        line_number += 1
+                        if not line or line.isspace():
+                            continue
+                        try:
+                            value = loads(line)
+                        except (ValueError, TypeError):
                             self._parse_errors += 1
+                            continue
+                        if prefix is not None:
+                            prefix.observe(line_number, value)
+                        if isinstance(value, dict):
+                            yield line_number, value
+                if carry:
+                    line_number += 1
+                    self._unterminated_line = line_number
+                    line = carry.decode("utf-8", errors="replace")
+                    if line and not line.isspace():
+                        try:
+                            value = loads(line)
+                        except (ValueError, TypeError):
+                            # A non-newline-terminated tail is commonly a record
+                            # still being written; retry it on the next scan.
+                            if line.endswith("\r"):
+                                self._parse_errors += 1
+                            else:
+                                self._incomplete_tail = True
                         else:
-                            self._incomplete_tail = True
-                        continue
-                    if prefix is not None:
-                        prefix.observe(line_number, value)
-                    if isinstance(value, dict) and not (self._parse_errors and self._unterminated_line == line_number):
-                        yield line_number, value
+                            if prefix is not None:
+                                prefix.observe(line_number, value)
+                            if isinstance(value, dict) and not self._parse_errors:
+                                yield line_number, value
+                if prefix is not None:
+                    prefix.lines = line_number
         except (OSError, UnicodeError):
             self._read_failed = True
             self._parse_errors += 1
@@ -807,38 +981,62 @@ class RolloutParser:
             self._compare_prefix_size = 0
 
     def parse(self, path: Path, *, simple_events=None) -> Tuple[List[ParsedRecord], int]:
-        # Detect a modern record before parsing old token_count events.  A
-        # rollout can contain both during migration; modern usage is the
-        # single-request source of truth and old totals would double count it.
+        # Single-pass file read: decode JSON lines once, strip bulky response
+        # content during buffering, detect modern token_usage_record presence,
+        # and construct ParsedRecord objects once at the end.
         self._parse_errors = 0
         self._read_failed = False
         self._incomplete_tail = False
         self._unterminated_line = None
+        fallback_mtime: Optional[float] = None
         try:
             info = path.stat()
             self._read_limit = info.st_size
             self._read_identity = (info.st_dev, info.st_ino)
+            fallback_mtime = info.st_mtime
         except OSError:
             self._read_limit = 0
             self._read_identity = None
             self._read_failed = True
         self._prefix = None
         has_modern = simple_events is not None
+        buffered_events: Optional[List[Tuple[int, Dict[str, Any]]]] = None
         if simple_events is None:
-            try:
-                for _, event in self._iter_json(path):
-                    if self._event_type(event) == "token_usage_record":
-                        has_modern = True
-                        break
-            except Exception:
-                pass
             if 0 < self._read_limit <= _APPEND_MAX_BYTES:
                 self._prefix = _RolloutPrefix(self._compare_prefix_size)
+            buffered_events = []
+            relevant_types = self._RELEVANT_EVENT_TYPES
+            for line_number, event in self._iter_json(path):
+                et = event.get("type")
+                if type(et) is str:
+                    et_norm = et if et in relevant_types else et.strip()
+                else:
+                    et_norm = str(et or "").strip()
+                if et_norm not in relevant_types:
+                    continue
+                if et_norm == "token_usage_record":
+                    has_modern = True
+                    buffered_events.append((line_number, event))
+                elif et_norm == "response_item":
+                    payload = event.get("payload")
+                    if isinstance(payload, dict):
+                        slim_payload = {
+                            "type": payload.get("type"),
+                            "role": payload.get("role"),
+                            "thread_id": payload.get("thread_id"),
+                            "threadId": payload.get("threadId"),
+                        }
+                    else:
+                        slim_payload = {}
+                    buffered_events.append((line_number, {
+                        "type": "response_item",
+                        "timestamp": event.get("timestamp"),
+                        "payload": slim_payload,
+                    }))
+                else:
+                    buffered_events.append((line_number, event))
 
-        # Reset errors from the lightweight schema-detection pass; report
-        # malformed lines exactly once from the real parse below.
         self._has_modern = has_modern
-        self._parse_errors = 0
         session_provider = "unknown"
         session_workspace = "Unknown"
         session_thread_id: Optional[str] = None
@@ -857,25 +1055,40 @@ class RolloutParser:
         cumulative_usage: Dict[str, Usage] = {}
         cumulative_snapshot_index: Dict[str, int] = {}
         legacy_request_index: Dict[str, int] = {}
-        records: List[ParsedRecord] = []
+        drafts: List[Dict[str, Any]] = []
         turn_starts: Dict[Tuple[str, str], Mapping[str, Any]] = {}
         turn_timings: Dict[Tuple[str, str], float] = {}
         turn_output_totals: Dict[Tuple[str, str], int] = {}
         turn_ttft: Dict[Tuple[str, str], float] = {}
         parent_by_thread: Dict[str, str] = {}
         request_timer = _RequestTimer(modern=has_modern)
-        parse_errors = 0
-        try:
-            fallback_mtime = path.stat().st_mtime
-        except OSError:
+        if fallback_mtime is None:
             fallback_mtime = time.time()
+        path_str = str(path)
 
-        events = simple_events if simple_events is not None else self._iter_json(path)
+        events = simple_events if simple_events is not None else buffered_events
+        observe_timer = request_timer.observe
         for line_number, event in events:
-            event_type = self._event_type(event)
-            payload = self._payload(event)
-            payload_type = str(payload.get("type") or "").strip()
-            request_timer.observe(line_number, event)
+            raw_type = event.get("type")
+            if raw_type == "response_item":
+                observe_timer(line_number, event)
+                continue
+            event_type = raw_type.strip() if type(raw_type) is str else str(raw_type or "").strip()
+            payload = event.get("payload")
+            if type(payload) is not dict:
+                payload = {}
+            if event_type == "token_usage_record":
+                usage_container = payload.get("usage")
+                if type(usage_container) is not dict:
+                    usage_container = event.get("usage")
+                usage = parse_usage(usage_container)
+                observe_timer(line_number, event, usage)
+                if usage is None:
+                    continue
+            else:
+                observe_timer(line_number, event)
+            raw_ptype = payload.get("type")
+            payload_type = raw_ptype.strip() if type(raw_ptype) is str else str(raw_ptype or "").strip()
 
             if event_type == "session_meta":
                 session_provider = str(
@@ -976,12 +1189,7 @@ class RolloutParser:
                 continue
 
             if event_type == "token_usage_record":
-                usage_container = payload.get("usage")
-                if not isinstance(usage_container, dict):
-                    usage_container = event.get("usage")
-                usage = parse_usage(usage_container)
-                if usage is None:
-                    continue
+                # usage was already parsed and passed to request_timer above.
                 # Most old and some current records omit thread_id.  The
                 # session metadata is their stable ownership context.
                 thread_id = self._thread_id(event, payload) or session_thread_id
@@ -1026,25 +1234,16 @@ class RolloutParser:
                 if thread_id and record_turn and turn_output is not None:
                     turn_output_totals[(thread_id, record_turn)] = turn_output
                 timestamp, day, hour = _parse_timestamp(event.get("timestamp"), fallback_mtime, self.timezone)
-                records.append(
-                    ParsedRecord(
-                        str(path),
-                        line_number,
-                        timestamp,
-                        day,
-                        hour,
-                        response_id,
-                        thread_id,
-                        provider,
-                        self.catalog.label(provider),
-                        model,
-                        workspace,
-                        usage,
-                        record_turn,
-                        ttft_ms=usage_ttft if usage_ttft and usage_ttft > 0 else None,
-                        parent_thread_id=str(parent_value) if parent_value is not None else None,
-                    )
-                )
+                drafts.append({
+                    "source_path": path_str, "source_line": line_number,
+                    "timestamp": timestamp, "day": day, "hour": hour,
+                    "response_id": response_id, "thread_id": thread_id,
+                    "provider": provider, "provider_label": self.catalog.label(provider),
+                    "model": model, "workspace": workspace, "usage": usage,
+                    "turn_id": record_turn,
+                    "ttft_ms": usage_ttft if usage_ttft and usage_ttft > 0 else None,
+                    "parent_thread_id": str(parent_value) if parent_value is not None else None,
+                })
                 continue
 
             if (
@@ -1094,10 +1293,6 @@ class RolloutParser:
                             usage.cache_read_available,
                             usage.cache_write_available,
                         )
-                    # A lower cumulative value means Codex reset the counter.
-                    # Count the new baseline once instead of emitting a
-                    # negative delta.  Model changes intentionally do not
-                    # reset this per-session counter.
                     cumulative_snapshot_index[context_id] = cumulative_snapshot_index.get(context_id, 0) + 1
                     response_id = "legacy:%s:cumulative:%d" % (
                         context_id,
@@ -1113,10 +1308,6 @@ class RolloutParser:
                             or state.get("turn_id")
                             or current_turn_id
                         )
-                        # A total snapshot alongside last_token_usage gives us
-                        # the missing request boundary for old logs. Identical
-                        # snapshots keep the same key; a changed cumulative
-                        # total becomes a second request even in one turn.
                         request_index: Optional[int] = None
                         if total_snapshot is not None:
                             previous_total = cumulative_usage.get(context_id)
@@ -1130,12 +1321,6 @@ class RolloutParser:
                         if request_index is not None:
                             response_id = "legacy:%s:request:%d" % (context_id, request_index)
                         else:
-                            # Without a request id or cumulative counter there
-                            # is no reliable boundary. Preserve the historical
-                            # conservative dedupe rule, but include the
-                            # inherited session and turn so separate sessions
-                            # cannot collide. Different usage in the same turn
-                            # remains distinct.
                             fingerprint = "|".join(
                                 str(value or "")
                                 for value in (
@@ -1147,94 +1332,92 @@ class RolloutParser:
                             )
                             response_id = "legacy:" + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
                 timestamp, day, hour = _parse_timestamp(event.get("timestamp"), fallback_mtime, self.timezone)
-                records.append(
-                    ParsedRecord(
-                        str(path),
-                        line_number,
-                        timestamp,
-                        day,
-                        hour,
-                        response_id or None,
-                        thread_id,
-                        provider or "unknown",
-                        self.catalog.label(provider or "unknown"),
-                        model or "unknown",
-                        workspace,
-                        usage,
-                        str(payload.get("turn_id") or current_turn_id or "") or None,
-                        parent_thread_id=str(parent_value) if parent_value is not None else None,
-                    )
-                )
-        for index, record in enumerate(records):
-            timing = request_timer.timings.get(record.source_line)
-            updates = dict(timing or {})
-            updates.update(request_timer.contexts.get(record.source_line, {}))
-            if updates:
-                records[index] = replace(record, **updates)
-        # A whole turn includes waits and tools. Never invent API-request or
-        # streaming timings from adjacent usage timestamps. Carry the same
-        # sample on its requests; aggregation deduplicates the hashed turn id.
-        # Mixed-attribution turns cannot be split into reliable model speeds.
+                prov = provider or "unknown"
+                drafts.append({
+                    "source_path": path_str, "source_line": line_number,
+                    "timestamp": timestamp, "day": day, "hour": hour,
+                    "response_id": response_id or None, "thread_id": thread_id,
+                    "provider": prov, "provider_label": self.catalog.label(prov),
+                    "model": model or "unknown", "workspace": workspace, "usage": usage,
+                    "turn_id": str(payload.get("turn_id") or current_turn_id or "") or None,
+                    "parent_thread_id": str(parent_value) if parent_value is not None else None,
+                })
+
+        timings = request_timer.timings
+        contexts = request_timer.contexts
         groups: Dict[Tuple[str, str], List[int]] = {}
-        for index, record in enumerate(records):
-            if not record.thread_id:
-                records[index] = replace(record, speed_exclusion_reason="missing_thread_id")
-            elif not record.turn_id:
-                records[index] = replace(record, speed_exclusion_reason="missing_turn_id")
-        for index, record in enumerate(records):
-            if record.thread_id and record.turn_id:
-                groups.setdefault((record.thread_id, record.turn_id), []).append(index)
+        for index, draft in enumerate(drafts):
+            sline = draft["source_line"]
+            timing = timings.get(sline)
+            if timing:
+                draft.update(timing)
+            ctx = contexts.get(sline)
+            if ctx:
+                draft.update(ctx)
+            tid = draft["thread_id"]
+            turn_id = draft["turn_id"]
+            if not tid:
+                draft["speed_exclusion_reason"] = "missing_thread_id"
+            elif not turn_id:
+                draft["speed_exclusion_reason"] = "missing_turn_id"
+            else:
+                groups.setdefault((tid, turn_id), []).append(index)
+
         for key, indices in groups.items():
             duration = turn_timings.get(key)
             group_key = hashlib.sha256(json.dumps(key).encode("utf-8")).hexdigest()
             reason = None
-            if len({(records[i].provider, records[i].model, records[i].workspace)
-                    for i in indices}) != 1:
+            first_d = drafts[indices[0]]
+            first_attr = (first_d["provider"], first_d["model"], first_d["workspace"])
+            if any((drafts[i]["provider"], drafts[i]["model"], drafts[i]["workspace"]) != first_attr for i in indices[1:]):
                 reason = "mixed_attribution"
-            elif any(not records[i].response_id for i in indices):
+            elif any(not drafts[i]["response_id"] for i in indices):
                 reason = "missing_request_id"
             elif duration is None:
                 reason = "missing_or_invalid_duration"
-            unique: Dict[str, ParsedRecord] = {}
-            # Require stable request ids to avoid overcounting duplicate usage.
+            unique: Dict[str, Dict[str, Any]] = {}
             for index in indices:
-                candidate = records[index]
-                if not candidate.response_id:
+                candidate = drafts[index]
+                rid = candidate["response_id"]
+                if not rid:
                     continue
-                prior = unique.get(candidate.response_id)
-                if prior is None or (candidate.usage.total_tokens, candidate.timestamp) > (
-                        prior.usage.total_tokens, prior.timestamp):
-                    unique[candidate.response_id] = candidate
-            output = sum(record.usage.output_tokens for record in unique.values())
-            # When a cumulative turn counter is present, prove we saw all
-            # output rather than silently computing from an incomplete copy.
+                prior = unique.get(rid)
+                if prior is None or (candidate["usage"].total_tokens, candidate["timestamp"]) > (
+                        prior["usage"].total_tokens, prior["timestamp"]):
+                    unique[rid] = candidate
+            output = sum(item["usage"].output_tokens for item in unique.values())
             if reason is None and key in turn_output_totals and turn_output_totals[key] != output:
                 reason = "inconsistent_turn_output"
             if reason is not None:
                 for index in indices:
-                    records[index] = replace(records[index], speed_group_key=group_key,
-                                             speed_exclusion_reason=reason)
-                continue
-            sample_day = max(unique.values(), key=lambda record: record.timestamp).day
-            for index in indices:
-                if records[index].day == sample_day:
-                    records[index] = replace(records[index], speed_group_key=group_key,
-                                             speed_output_tokens=output, speed_duration_ms=duration,
-                                             speed_exclusion_reason=None)
-                else:
-                    records[index] = replace(records[index], speed_group_key=group_key,
-                                             speed_exclusion_reason="outside_sample_day")
-        # A TTFT attached to a turn completion is one turn-level sample. Carry
-        # it on one request only so aggregate counts remain stable.
-        for key, indices in groups.items():
+                    d = drafts[index]
+                    d["speed_group_key"] = group_key
+                    d["speed_exclusion_reason"] = reason
+            else:
+                sample_day = max(unique.values(), key=lambda item: item["timestamp"])["day"]
+                for index in indices:
+                    d = drafts[index]
+                    d["speed_group_key"] = group_key
+                    if d["day"] == sample_day:
+                        d["speed_output_tokens"] = output
+                        d["speed_duration_ms"] = duration
+                        d["speed_exclusion_reason"] = None
+                    else:
+                        d["speed_exclusion_reason"] = "outside_sample_day"
+
             reported = turn_ttft.get(key)
             if reported is None:
-                candidates = [records[index].ttft_ms for index in indices if records[index].ttft_ms]
-                reported = candidates[0] if candidates else None
-            if reported is not None and reported > 0:
-                first_index = min(indices, key=lambda i: records[i].timestamp)
                 for index in indices:
-                    records[index] = replace(records[index], ttft_ms=reported if index == first_index else None)
+                    val = drafts[index].get("ttft_ms")
+                    if val:
+                        reported = val
+                        break
+            if reported is not None and reported > 0:
+                first_index = min(indices, key=lambda i: drafts[i]["timestamp"])
+                for index in indices:
+                    drafts[index]["ttft_ms"] = reported if index == first_index else None
+
+        records = [ParsedRecord(**draft) for draft in drafts]
         return records, self._parse_errors
 
     @staticmethod
@@ -1282,6 +1465,52 @@ class RolloutParser:
         return duration if math.isfinite(duration) and duration > 0 else None
 
 
+_HERMES_META_KEYS = (
+    'session_id', 'task', 'profile_name', 'workspace_source', 'billing_provider',
+    'billing_base_url', 'billing_mode', 'cost_status', 'cost_source',
+    'hermes_estimated_cost_usd', 'hermes_actual_cost_usd', 'first_seen', 'last_seen',
+    'source_identity',
+)
+
+
+def _unpack_hermes_meta(raw: Any) -> Dict[str, Any]:
+    data = DashboardDB._json_object(raw)
+    if not data:
+        return {}
+    result = {name: data.get(name) for name in _HERMES_META_KEYS}
+    for key, val in data.items():
+        if key not in result:
+            result[key] = val
+    return result
+
+
+_SNAPSHOT_ENRICHED_COLUMNS = """
+    s.id, s.fingerprint, s.context_id, s.timestamp, s.day, s.hour,
+    s.input_tokens, s.output_tokens, s.cached_input_tokens,
+    s.cache_write_input_tokens, s.reasoning_output_tokens, s.total_tokens,
+    s.source_kind, s.api_call_count,
+    COALESCE(NULLIF(s.hermes_metadata, ''), '{}') AS hermes_metadata,
+    COALESCE(sg.speed_group_key, s.speed_group_key) AS speed_group_key,
+    s.speed_group_id, s.speed_output_tokens, s.speed_duration_ms,
+    s.request_duration_estimate_ms, s.request_output_tokens_per_second_estimate,
+    s.request_timing_source, s.request_speed_exclusion_reason,
+    s.context_window_tokens, s.context_input_tokens, s.context_observed_at,
+    s.cache_read_available, s.cache_write_available, s.ttft_ms,
+    COALESCE(ht.thread_key, s.thread_key) AS thread_key,
+    COALESCE(ht.parent_thread_key, s.parent_thread_key) AS parent_thread_key,
+    COALESCE(ht.task_id, s.task_id) AS task_id,
+    s.thread_ref_id, s.agent_role, s.speed_exclusion_reason,
+    s.pricing_status,
+    COALESCE(p.snapshot_json, s.rate_snapshot) AS rate_snapshot,
+    COALESCE(p.snapshot_json, s.rate_snapshot) AS effective_rate_snapshot,
+    s.rate_snapshot_id, s.cost_multiplier,
+    s.cost_before_discount_usd, s.cost_after_discount_usd,
+    s.cost_breakdown_before_discount,
+    s.cache_savings_before_discount_usd, s.cache_savings_after_discount_usd,
+    c.provider, c.model, c.workspace
+"""
+
+
 class DashboardDB:
     """Durable local usage history and dashboard aggregations."""
 
@@ -1318,13 +1547,37 @@ class DashboardDB:
         self._append_cache: Dict[str, _AppendCheckpoint] = {}
         self._append_epoch = 0
         self._append_storage_version = None
+        self._reader_cond = threading.Condition()
+        self._idle_readers: List[Tuple[int, sqlite3.Connection]] = []
+        self._active_readers = 0
+        self._opening_readers = 0
+        self._closing_readers = 0
+        self._readers_draining = 0
+        self._closed = False
+        self._writer_closed = False
+        self._max_readers = 8
+        self._max_idle_readers = 8
+        self._readers_all: set[sqlite3.Connection] = set()
+        self._db_generation = 0
+        self._context_cache: Dict[Tuple[str, str, str], int] = {}
+        self._pricing_snapshot_cache: Dict[str, int] = {}
+        self._thread_ref_cache: Dict[Tuple[Optional[str], Optional[str], Optional[str]], int] = {}
+        self._speed_group_cache: Dict[str, int] = {}
+        self._thread_rel_cache: Dict[str, Tuple[Optional[str], str]] = {}
+        self._batch_existing_rates: Optional[Dict[bytes, str]] = None
+        self._batch_snapshot_rows: Optional[Dict[int, Dict[str, Any]]] = None
+        self._batch_fresh_files: Optional[Dict[int, Dict[bytes, Tuple[int, int]]]] = None
         self._connection = self._open_connection()
         self._connection.row_factory = sqlite3.Row
         with self._lock:
             try:
+                if self._connection.execute("PRAGMA page_count").fetchone()[0] == 0:
+                    self._connection.execute("PRAGMA page_size=8192")
                 self._connection.execute("PRAGMA foreign_keys=ON")
                 self._connection.execute("PRAGMA journal_mode=WAL")
                 self._connection.execute("PRAGMA synchronous=FULL")
+                self._connection.execute("PRAGMA temp_store=MEMORY")
+                self._connection.execute("PRAGMA cache_size=-16000")
                 self._create_schema()
             except Exception:
                 self._connection.close()
@@ -1335,23 +1588,28 @@ class DashboardDB:
 
     def _fill_missing_openai_prices(self) -> None:
         """Repair only missing catalog quotes. Keep priced and free snapshots frozen."""
-        with self._lock, self._connection:
-            rows = self._connection.execute("""
-                SELECT s.id, c.model, c.provider, s.timestamp, s.input_tokens,
-                       s.cached_input_tokens, s.cache_write_input_tokens, s.output_tokens
-                FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
-                JOIN history_contexts c ON c.id=s.context_id
-                JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
-                WHERE s.pricing_status='unpriced' AND s.source_kind='codex'
-                  AND c.model IN ('gpt-6.1-terra','gpt-6.3-astra')
-                  AND json_extract(p.snapshot_json,'$.note')='No official price is configured for this model.'
-            """).fetchall()
-            for row in rows:
-                quote = self._quote_for_usage(
-                    row["model"], row["provider"], row["timestamp"], row["input_tokens"],
-                    row["cached_input_tokens"], row["cache_write_input_tokens"], row["output_tokens"])
-                if quote["pricing_status"] == "priced":
-                    self._save_quote_on_snapshot(row["id"], quote)
+        with self._lock:
+            try:
+                with self._connection:
+                    rows = self._connection.execute("""
+                        SELECT s.id, c.model, c.provider, s.timestamp, s.input_tokens,
+                               s.cached_input_tokens, s.cache_write_input_tokens, s.output_tokens
+                        FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
+                        JOIN history_contexts c ON c.id=s.context_id
+                        JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                        WHERE s.pricing_status='unpriced' AND s.source_kind='codex'
+                          AND c.model IN ('gpt-6.1-terra','gpt-6.3-astra')
+                          AND json_extract(p.snapshot_json,'$.note')='No official price is configured for this model.'
+                    """).fetchall()
+                    for row in rows:
+                        quote = self._quote_for_usage(
+                            row["model"], row["provider"], row["timestamp"], row["input_tokens"],
+                            row["cached_input_tokens"], row["cache_write_input_tokens"], row["output_tokens"])
+                        if quote["pricing_status"] == "priced":
+                            self._save_quote_on_snapshot(row["id"], quote)
+            except Exception:
+                self._clear_write_caches()
+                raise
 
 
     def _open_connection(self) -> sqlite3.Connection:
@@ -1384,27 +1642,260 @@ class DashboardDB:
         }
         return sqlite3.connect(str(self.db_path), check_same_thread=False)
 
+    def _clear_write_caches(self) -> None:
+        self._context_cache.clear()
+        self._pricing_snapshot_cache.clear()
+        self._thread_ref_cache.clear()
+        self._speed_group_cache.clear()
+        self._thread_rel_cache.clear()
+
+    def _open_reader_connection(self, db_path: Path) -> sqlite3.Connection:
+        reader = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
+        reader.row_factory = sqlite3.Row
+        reader.create_function("canonical_model", 1, canonical_model)
+        reader.execute("PRAGMA temp_store=MEMORY")
+        reader.execute("PRAGMA cache_size=-16000")
+        return reader
+
+    def _finish_closing_readers(self, handles: Sequence[sqlite3.Connection]) -> None:
+        """Physically close handles outside _reader_cond, then release capacity slots."""
+        if not handles:
+            return
+        try:
+            for conn in handles:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        finally:
+            with self._reader_cond:
+                self._closing_readers -= len(handles)
+                for conn in handles:
+                    self._readers_all.discard(conn)
+                self._reader_cond.notify_all()
+
+    @contextlib.contextmanager
+    def _reader(self) -> Iterator[sqlite3.Connection]:
+        """Borrow a pooled WAL reader with a strict physical cap (active+opening+closing+idle <= _max_readers)."""
+        reader: Optional[sqlite3.Connection] = None
+        gen = -1
+        while True:
+            stale: List[sqlite3.Connection] = []
+            need_open = False
+            db_path = self.db_path
+            with self._reader_cond:
+                while True:
+                    if self._closed:
+                        raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                    if self._readers_draining > 0:
+                        self._reader_cond.wait()
+                        continue
+                    gen = self._db_generation
+                    db_path = self.db_path
+                    while self._idle_readers:
+                        cand_gen, cand = self._idle_readers.pop()
+                        if cand_gen == gen:
+                            reader = cand
+                            self._active_readers += 1
+                            break
+                        stale.append(cand)
+                    if stale:
+                        self._closing_readers += len(stale)
+                    if reader is not None:
+                        break
+                    if stale:
+                        # Close stale handles outside the lock first so their slots
+                        # are accurately reclaimed before capacity checks.
+                        break
+                    if self._active_readers + self._opening_readers + self._closing_readers >= self._max_readers:
+                        self._reader_cond.wait()
+                        continue
+                    self._opening_readers += 1
+                    need_open = True
+                    break
+            if stale:
+                self._finish_closing_readers(stale)
+            if reader is not None:
+                try:
+                    if reader.in_transaction:
+                        reader.rollback()
+                    break
+                except sqlite3.Error:
+                    with self._reader_cond:
+                        self._active_readers -= 1
+                        self._closing_readers += 1
+                    self._finish_closing_readers((reader,))
+                    reader = None
+                    continue
+            if not need_open:
+                continue
+            try:
+                opened = self._open_reader_connection(db_path)
+            except BaseException:
+                with self._reader_cond:
+                    self._opening_readers -= 1
+                    self._reader_cond.notify_all()
+                raise
+            discard_opened = False
+            closed_during_open = False
+            with self._reader_cond:
+                self._opening_readers -= 1
+                if self._closed:
+                    discard_opened = True
+                    closed_during_open = True
+                    self._closing_readers += 1
+                    self._readers_all.add(opened)
+                elif self._readers_draining == 0 and gen == self._db_generation:
+                    self._readers_all.add(opened)
+                    self._active_readers += 1
+                    reader = opened
+                else:
+                    discard_opened = True
+                    self._closing_readers += 1
+                    self._readers_all.add(opened)
+                self._reader_cond.notify_all()
+            if discard_opened:
+                self._finish_closing_readers((opened,))
+                if closed_during_open:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                continue
+            break
+        broken = False
+        try:
+            yield reader
+        except sqlite3.Error:
+            broken = True
+            raise
+        finally:
+            if not broken:
+                try:
+                    if reader.in_transaction:
+                        reader.rollback()
+                except sqlite3.Error:
+                    broken = True
+            to_close: Optional[sqlite3.Connection] = None
+            with self._reader_cond:
+                self._active_readers -= 1
+                if (not broken and not self._closed and self._readers_draining == 0
+                        and gen == self._db_generation
+                        and len(self._idle_readers) < self._max_readers):
+                    self._idle_readers.append((gen, reader))
+                    self._reader_cond.notify_all()
+                else:
+                    self._closing_readers += 1
+                    to_close = reader
+            if to_close is not None:
+                self._finish_closing_readers((to_close,))
+
+    @contextlib.contextmanager
+    def _suspend_readers(self, *, permanent: bool = False) -> Iterator[None]:
+        """Drain active/opening/closing readers and block new checkouts during VACUUM/relocate/close."""
+        with self._reader_cond:
+            if permanent:
+                self._closed = True
+            self._readers_draining += 1
+            self._db_generation += 1
+            idle = [conn for _, conn in self._idle_readers]
+            self._idle_readers.clear()
+            if idle:
+                self._closing_readers += len(idle)
+            self._reader_cond.notify_all()
+        if idle:
+            self._finish_closing_readers(idle)
+        with self._reader_cond:
+            while self._active_readers > 0 or self._opening_readers > 0 or self._closing_readers > 0:
+                self._reader_cond.wait()
+        try:
+            yield
+        finally:
+            with self._reader_cond:
+                self._readers_draining -= 1
+                self._reader_cond.notify_all()
+
+    def _close_readers(self) -> None:
+        with self._suspend_readers():
+            pass
+
     def close(self) -> None:
         with self._scan_lock, self._lock:
-            self._maintain_storage(force=True)
-            self._connection.close()
+            with self._suspend_readers(permanent=True):
+                if not self._writer_closed:
+                    try:
+                        self._maintain_storage(force=True)
+                    finally:
+                        self._writer_closed = True
+                        try:
+                            self._connection.close()
+                        except sqlite3.Error:
+                            pass
 
     @staticmethod
     def _json_object(value: Any) -> Dict[str, Any]:
+        if not value or value == "{}":
+            return {}
         try:
             result = json.loads(value) if isinstance(value, str) else value
         except (ValueError, TypeError):
             result = None
         return result if isinstance(result, dict) else {}
 
-    def _pricing_snapshot_id(self, snapshot: Mapping[str, Any]) -> int:
-        encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    def _pricing_snapshot_id(self, snapshot: Mapping[str, Any], encoded: Optional[str] = None) -> int:
+        if encoded is None:
+            encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        cached = self._pricing_snapshot_cache.get(encoded)
+        if cached is not None:
+            return cached
         digest = hashlib.sha256(encoded.encode("utf-8")).digest()
         self._connection.execute(
             "INSERT OR IGNORE INTO pricing_snapshots(snapshot_hash,snapshot_json) VALUES (?,?)",
             (digest, encoded))
-        return int(self._connection.execute(
+        row_id = int(self._connection.execute(
             "SELECT id FROM pricing_snapshots WHERE snapshot_hash=?", (digest,)).fetchone()[0])
+        self._pricing_snapshot_cache[encoded] = row_id
+        return row_id
+
+    def _context_id(self, context: Tuple[str, str, str]) -> int:
+        cached = self._context_cache.get(context)
+        if cached is not None:
+            return cached
+        self._connection.execute(
+            "INSERT OR IGNORE INTO history_contexts(provider,model,workspace) VALUES (?,?,?)", context)
+        row_id = int(self._connection.execute(
+            "SELECT id FROM history_contexts WHERE provider=? AND model=? AND workspace=?", context).fetchone()[0])
+        self._context_cache[context] = row_id
+        return row_id
+
+    def _thread_ref_id(self, thread_key: Optional[str], parent_thread_key: Optional[str], task_id: Optional[str]) -> Optional[int]:
+        if thread_key is None and parent_thread_key is None and task_id is None:
+            return None
+        triple = (thread_key, parent_thread_key, task_id)
+        cached = self._thread_ref_cache.get(triple)
+        if cached is not None:
+            return cached
+        key_hash = hashlib.sha256(
+            f"{thread_key or ''}\0{parent_thread_key or ''}\0{task_id or ''}".encode("utf-8")
+        ).digest()[:16]
+        self._connection.execute(
+            "INSERT OR IGNORE INTO history_threads(key_hash,thread_key,parent_thread_key,task_id) VALUES (?,?,?,?)",
+            (key_hash, thread_key, parent_thread_key, task_id))
+        row_id = int(self._connection.execute(
+            "SELECT id FROM history_threads WHERE key_hash=?", (key_hash,)).fetchone()[0])
+        self._thread_ref_cache[triple] = row_id
+        return row_id
+
+    def _speed_group_id(self, speed_group_key: Optional[str]) -> Optional[int]:
+        if not speed_group_key:
+            return None
+        cached = self._speed_group_cache.get(speed_group_key)
+        if cached is not None:
+            return cached
+        self._connection.execute(
+            "INSERT OR IGNORE INTO history_speed_groups(speed_group_key) VALUES (?)",
+            (speed_group_key,))
+        row_id = int(self._connection.execute(
+            "SELECT id FROM history_speed_groups WHERE speed_group_key=?", (speed_group_key,)).fetchone()[0])
+        self._speed_group_cache[speed_group_key] = row_id
+        return row_id
 
     def _stored_pricing_rules(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -1430,37 +1921,47 @@ class DashboardDB:
         rate_snapshot: Optional[Mapping[str, Any]] = None,
         aggregate=False, hermes_metadata=None,
     ) -> Dict[str, Any]:
-        usage = {
-            "timestamp": timestamp,
-            "input_tokens": int(input_tokens or 0),
-            "cached_input_tokens": int(cached_input_tokens or 0),
-            "cache_write_input_tokens": int(cache_write_input_tokens or 0),
-            "output_tokens": int(output_tokens or 0),
-            "provider": provider,
-        }
-        quote = None
+        in_tok = int(input_tokens or 0)
+        cached_tok = int(cached_input_tokens or 0)
+        write_tok = int(cache_write_input_tokens or 0)
+        out_tok = int(output_tokens or 0)
         if aggregate:
             # Hermes reports disjoint input/read/write buckets; the pricing
             # catalog expects input inclusive of both cache buckets. Convert
             # only at this boundary, including when replaying frozen rates.
-            usage['input_tokens'] = sum(max(0, usage[key]) for key in (
-                'input_tokens', 'cached_input_tokens', 'cache_write_input_tokens'))
-            usage['aggregate'] = True
+            in_tok = (in_tok if in_tok > 0 else 0) + (cached_tok if cached_tok > 0 else 0) + (write_tok if write_tok > 0 else 0)
             if rate_snapshot and rate_snapshot.get('cost_origin') == 'hermes_reported':
                 rate_snapshot = None
+        quote = None
         if rate_snapshot:
             frozen = getattr(self.pricing, "quote_from_snapshot", None)
             if callable(frozen):
-                quote = frozen(dict(rate_snapshot), model=model, **{k: v for k, v in usage.items() if k != 'aggregate'})
+                quote = frozen(dict(rate_snapshot), model=model, timestamp=timestamp,
+                               input_tokens=in_tok, cached_input_tokens=cached_tok,
+                               cache_write_input_tokens=write_tok, output_tokens=out_tok,
+                               provider=provider)
         if quote is None:
             try:
-                quote = self.pricing.quote(model, **usage)
+                if aggregate:
+                    quote = self.pricing.quote(model, timestamp=timestamp, input_tokens=in_tok,
+                                               cached_input_tokens=cached_tok, cache_write_input_tokens=write_tok,
+                                               output_tokens=out_tok, provider=provider, aggregate=True)
+                else:
+                    quote = self.pricing.quote(model, timestamp=timestamp, input_tokens=in_tok,
+                                               cached_input_tokens=cached_tok, cache_write_input_tokens=write_tok,
+                                               output_tokens=out_tok, provider=provider)
             except TypeError:
-                usage.pop("provider", None)
-                quote = self.pricing.quote(model, **usage)
+                if aggregate:
+                    quote = self.pricing.quote(model, timestamp=timestamp, input_tokens=in_tok,
+                                               cached_input_tokens=cached_tok, cache_write_input_tokens=write_tok,
+                                               output_tokens=out_tok, aggregate=True)
+                else:
+                    quote = self.pricing.quote(model, timestamp=timestamp, input_tokens=in_tok,
+                                               cached_input_tokens=cached_tok, cache_write_input_tokens=write_tok,
+                                               output_tokens=out_tok)
         status = str(getattr(quote, "status", "unpriced"))
-        rate = getattr(quote, "rate_snapshot", None)
-        rate = dict(rate) if isinstance(rate, Mapping) else {}
+        rate_raw = getattr(quote, "rate_snapshot", None)
+        rate = dict(rate_raw) if isinstance(rate_raw, Mapping) else {}
         snapshot_status = str(rate.get("status") or status)
         is_priced = bool(getattr(quote, "is_priced", status in ("priced", "free")))
         if status == "unpriced" or snapshot_status == "unpriced":
@@ -1475,7 +1976,8 @@ class DashboardDB:
                 "source": getattr(quote, "source_url", None),
                 "note": getattr(quote, "note", None),
             }
-        multiplier = _as_float(getattr(quote, "cost_multiplier", 1.0))
+        raw_mult = getattr(quote, "cost_multiplier", 1.0)
+        multiplier = raw_mult if (type(raw_mult) is float and math.isfinite(raw_mult) and raw_mult >= 0) else (_as_float(raw_mult) if raw_mult is not None else 1.0)
         if multiplier is None:
             multiplier = 1.0
         before = getattr(quote, "cost_before_discount_usd", None)
@@ -1484,8 +1986,8 @@ class DashboardDB:
             before = getattr(quote, "estimated_cost_usd", None)
         if after is None and is_priced:
             after = getattr(quote, "estimated_cost_usd", None)
-        before = _as_float(before) if is_priced else None
-        after = _as_float(after) if is_priced else None
+        before = (before if (type(before) is float and math.isfinite(before) and before >= 0) else _as_float(before)) if is_priced else None
+        after = (after if (type(after) is float and math.isfinite(after) and after >= 0) else _as_float(after)) if is_priced else None
         breakdown = getattr(quote, "cost_breakdown_before_discount", None)
         if not isinstance(breakdown, Mapping):
             breakdown = {}
@@ -1493,17 +1995,16 @@ class DashboardDB:
         saving_after = getattr(quote, "cache_savings_after_discount_usd", None)
         result = {
             "pricing_status": snapshot_status if is_priced else "unpriced",
-            "rate_snapshot": dict(rate),
+            "rate_snapshot": rate,
             "cost_multiplier": multiplier,
             "cost_before_discount_usd": before,
             "cost_after_discount_usd": after,
-            "cost_breakdown_before_discount": dict(breakdown),
-            "cache_savings_before_discount_usd": _as_float(saving_before),
-            "cache_savings_after_discount_usd": _as_float(saving_after),
+            "cost_breakdown_before_discount": breakdown,
+            "cache_savings_before_discount_usd": saving_before if (type(saving_before) is float and math.isfinite(saving_before) and saving_before >= 0) else _as_float(saving_before),
+            "cache_savings_after_discount_usd": saving_after if (type(saving_after) is float and math.isfinite(saving_after) and saving_after >= 0) else _as_float(saving_after),
         }
         if aggregate:
             metadata = hermes_metadata or {}
-            rate = result['rate_snapshot']
             rate['cost_origin'] = 'reference_estimate' if is_priced else 'unpriced'
             limitation = 'Hermes 聚合用量按普通档参考价估算；无法判断是否触发长上下文阶梯价。'
             if limitation not in str(rate.get('note') or ''):
@@ -1538,6 +2039,7 @@ class DashboardDB:
                 self._connection.commit()
             except Exception:
                 self._connection.rollback()
+                self._clear_write_caches()
                 raise
 
     def _save_quote_on_snapshot(self, snapshot_id: int, quote: Mapping[str, Any]) -> None:
@@ -1546,10 +2048,9 @@ class DashboardDB:
             rate_snapshot_id=?, cost_multiplier=?, cost_before_discount_usd=?, cost_after_discount_usd=?,
             cost_breakdown_before_discount=?, cache_savings_before_discount_usd=?,
             cache_savings_after_discount_usd=? WHERE id=?""", (
-            quote["pricing_status"], "{}", rate_snapshot_id,
+            quote["pricing_status"], "", rate_snapshot_id,
             quote["cost_multiplier"], quote["cost_before_discount_usd"],
-            quote["cost_after_discount_usd"], json.dumps(quote["cost_breakdown_before_discount"],
-                ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            quote["cost_after_discount_usd"], "",
             quote["cache_savings_before_discount_usd"], quote["cache_savings_after_discount_usd"],
             snapshot_id))
 
@@ -1652,29 +2153,25 @@ class DashboardDB:
         backup_directory = self.db_path.parent / "backups"
         backup_directory.mkdir(parents=True, exist_ok=True)
         stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-        backup_path = backup_directory / ("usage-cleanup-%s-%s.sqlite3" % (stamp, uuid.uuid4().hex))
-        target = None
-        try:
-            target = sqlite3.connect(str(backup_path), timeout=5.0)
-            self._connection.backup(target)
-            check = target.execute("PRAGMA quick_check(1)").fetchone()
-            if not check or str(check[0]).casefold() != "ok":
-                raise sqlite3.DatabaseError("SQLite 备份未通过完整性检查")
-            target.close()
-            target = None
-            return backup_path
-        except Exception:
-            if target is not None:
-                try:
-                    target.close()
-                except sqlite3.Error:
-                    pass
-            for suffix in ("", "-wal", "-shm"):
-                try:
-                    Path(str(backup_path) + suffix).unlink()
-                except OSError:
-                    pass
-            raise
+        backup_path = backup_directory / ("usage-cleanup-%s-%s.zip" % (stamp, uuid.uuid4().hex))
+        with tempfile.TemporaryDirectory(dir=backup_directory, prefix=".cleanup-") as folder:
+            copy = Path(folder) / "usage.sqlite3"
+            target = sqlite3.connect(str(copy), timeout=5.0)
+            try:
+                self._connection.backup(target)
+                check = target.execute("PRAGMA quick_check(1)").fetchone()
+                if not check or str(check[0]).casefold() != "ok":
+                    raise sqlite3.DatabaseError("SQLite 备份未通过完整性检查")
+            finally:
+                target.close()
+            archive = Path(folder) / "backup.zip"
+            with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=6) as handle:
+                handle.write(copy, copy.name)
+            with zipfile.ZipFile(archive) as handle:
+                if handle.namelist() != [copy.name] or handle.testzip() is not None:
+                    raise sqlite3.DatabaseError("SQLite 备份压缩包未通过完整性检查")
+            archive.replace(backup_path)
+        return backup_path
 
     def cleanup_history(self, days: int, expected_cutoff: Optional[str] = None) -> Dict[str, Any]:
         days = self._validate_cleanup_days(days)
@@ -1743,26 +2240,29 @@ class DashboardDB:
                     self._connection.commit()
                 except Exception:
                     self._connection.rollback()
+                    self._clear_write_caches()
                     raise
 
                 # Cleanup is committed and recoverable from backup_path even
                 # if physical compaction fails; report that limitation without
                 # pretending the logical cleanup failed.
                 space_reclaimed = True
-                try:
-                    self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    self._connection.execute("VACUUM")
-                    checkpoint = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if checkpoint and checkpoint[0]:
+                with self._suspend_readers():
+                    try:
+                        self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        self._connection.execute("VACUUM")
+                        checkpoint = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        if checkpoint and checkpoint[0]:
+                            space_reclaimed = False
+                        self._last_maintenance = time.monotonic()
+                    except sqlite3.DatabaseError:
                         space_reclaimed = False
-                    self._last_maintenance = time.monotonic()
-                except sqlite3.DatabaseError:
-                    space_reclaimed = False
                 after_requests = int(self._connection.execute(
                     "SELECT COALESCE(SUM(s.api_call_count),0) FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id").fetchone()[0])
                 after_old_snapshots = int(self._connection.execute(
                     "SELECT COUNT(*) FROM history_snapshots WHERE day < ?", (cutoff_day,)
                 ).fetchone()[0])
+                self._clear_write_caches()
                 self._invalidate_append_cache()
                 self._data_version += 1
                 self._dashboard_cache.clear()
@@ -1864,16 +2364,18 @@ class DashboardDB:
                             raise RuntimeError("未能保存数据库位置设置")
 
                     old_connection = self._connection
-                    self.db_path = destination
-                    self._connection = new_connection
-                    new_connection = None
-                    self._invalidate_append_cache()
-                    self._data_version += 1
-                    self._dashboard_cache.clear()
-                    try:
-                        old_connection.close()
-                    except sqlite3.Error:
-                        pass
+                    with self._suspend_readers():
+                        self.db_path = destination
+                        self._connection = new_connection
+                        new_connection = None
+                        self._clear_write_caches()
+                        self._invalidate_append_cache()
+                        self._data_version += 1
+                        self._dashboard_cache.clear()
+                        try:
+                            old_connection.close()
+                        except sqlite3.Error:
+                            pass
                     return {"ok": True, "settings": new_settings,
                             "previous_path": str(previous_path)}
                 except Exception:
@@ -1958,6 +2460,52 @@ class DashboardDB:
                     self._connection.backup(target)
                 finally:
                     target.close()
+        compact_upgrade = bool(snapshot_columns) and not {"thread_ref_id", "speed_group_id"}.issubset(snapshot_columns)
+        compact_backup: Optional[Path] = None
+        if compact_upgrade:
+            # Always create and verify a fresh rollback backup before compacting
+            # an uncompacted schema. Never overwrite or trust a pre-existing file
+            # at .pre-compact.bak (it may be corrupt or from an older restore).
+            reserved_path: Optional[Path] = None
+            default_bak = Path(str(self.db_path) + ".pre-compact.bak")
+            candidates = [default_bak]
+            stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            for _ in range(8):
+                candidates.append(Path(f"{self.db_path}.pre-compact-{stamp}-{uuid.uuid4().hex[:8]}.bak"))
+            for cand in candidates:
+                try:
+                    fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+                os.close(fd)
+                reserved_path = cand
+                break
+            if reserved_path is None:
+                raise OSError("无法为升级前数据库备份分配唯一文件名")
+            tmp_bak = Path(f"{reserved_path}.{uuid.uuid4().hex}.tmp")
+            target: Optional[sqlite3.Connection] = None
+            try:
+                target = sqlite3.connect(str(tmp_bak), timeout=5.0)
+                self._connection.backup(target)
+                check = target.execute("PRAGMA quick_check(1)").fetchone()
+                if not check or str(check[0]).casefold() != "ok":
+                    raise sqlite3.DatabaseError("升级前数据库备份未通过完整性检查")
+                target.close()
+                target = None
+                os.replace(str(tmp_bak), str(reserved_path))
+                compact_backup = reserved_path
+            except Exception:
+                if target is not None:
+                    try:
+                        target.close()
+                    except sqlite3.Error:
+                        pass
+                for leftover in (tmp_bak, reserved_path):
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+                raise
         backup = None
         if migrating:
             # The analytics backup already captures the exact pre-migration
@@ -1992,6 +2540,11 @@ class DashboardDB:
                 """CREATE TABLE IF NOT EXISTS history_contexts (
                     id INTEGER PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL,
                     workspace TEXT NOT NULL, UNIQUE(provider, model, workspace))""",
+                """CREATE TABLE IF NOT EXISTS history_threads (
+                    id INTEGER PRIMARY KEY, key_hash BLOB NOT NULL UNIQUE,
+                    thread_key TEXT, parent_thread_key TEXT, task_id TEXT)""",
+                """CREATE TABLE IF NOT EXISTS history_speed_groups (
+                    id INTEGER PRIMARY KEY, speed_group_key TEXT NOT NULL UNIQUE)""",
                 """CREATE TABLE IF NOT EXISTS pricing_snapshots (
                     id INTEGER PRIMARY KEY, snapshot_hash BLOB NOT NULL UNIQUE,
                     snapshot_json TEXT NOT NULL)""",
@@ -2005,7 +2558,8 @@ class DashboardDB:
                     source_kind TEXT NOT NULL DEFAULT 'codex',
                     api_call_count INTEGER NOT NULL DEFAULT 1,
                     hermes_metadata TEXT NOT NULL DEFAULT '{}',
-                    speed_group_key TEXT, speed_output_tokens INTEGER NOT NULL DEFAULT 0,
+                    speed_group_key TEXT, speed_group_id INTEGER,
+                    speed_output_tokens INTEGER NOT NULL DEFAULT 0,
                     speed_duration_ms REAL NOT NULL DEFAULT 0,
                     request_duration_estimate_ms REAL,
                     request_output_tokens_per_second_estimate REAL,
@@ -2015,12 +2569,13 @@ class DashboardDB:
                     cache_read_available INTEGER NOT NULL DEFAULT 0,
                     cache_write_available INTEGER NOT NULL DEFAULT 0,
                     ttft_ms REAL, thread_key TEXT, parent_thread_key TEXT, task_id TEXT,
+                    thread_ref_id INTEGER,
                     agent_role TEXT NOT NULL DEFAULT 'unknown', speed_exclusion_reason TEXT,
                     pricing_status TEXT NOT NULL DEFAULT 'unpriced',
-                    rate_snapshot TEXT NOT NULL DEFAULT '{}', rate_snapshot_id INTEGER,
+                    rate_snapshot TEXT NOT NULL DEFAULT '', rate_snapshot_id INTEGER,
                     cost_multiplier REAL NOT NULL DEFAULT 1,
                     cost_before_discount_usd REAL, cost_after_discount_usd REAL,
-                    cost_breakdown_before_discount TEXT NOT NULL DEFAULT '{}',
+                    cost_breakdown_before_discount TEXT NOT NULL DEFAULT '',
                     cache_savings_before_discount_usd REAL,
                     cache_savings_after_discount_usd REAL)""",
                 """CREATE TABLE IF NOT EXISTS history_requests (
@@ -2033,13 +2588,14 @@ class DashboardDB:
                 "CREATE INDEX IF NOT EXISTS idx_history_logical ON history_sources(logical_key)",
                 "CREATE INDEX IF NOT EXISTS idx_history_day ON history_snapshots(day)",
                 # Only Hermes filters task_id directly. Codex resolves task members
-                # by thread, retaining the full equality check after prefix lookup.
+                # by thread via normalized thread_ref_id, keeping the prefix index empty
+                # for new rows while staying compatible with legacy rows.
                 """CREATE INDEX IF NOT EXISTS idx_history_hermes_task
                     ON history_snapshots(task_id) WHERE source_kind='hermes'""",
                 """CREATE INDEX IF NOT EXISTS idx_history_thread_prefix
                     ON history_snapshots(substr(thread_key,1,10))""",
-                "CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history_snapshots(timestamp DESC)",
-                "CREATE INDEX IF NOT EXISTS idx_history_tokens ON history_snapshots(total_tokens DESC, timestamp DESC)",
+                """CREATE INDEX IF NOT EXISTS idx_history_thread_ref
+                    ON history_snapshots(thread_ref_id) WHERE thread_ref_id IS NOT NULL""",
                 """CREATE TABLE IF NOT EXISTS thread_relationships (
                     thread_key TEXT PRIMARY KEY, parent_thread_key TEXT,
                     agent_role TEXT NOT NULL DEFAULT 'main', updated_at TEXT NOT NULL) WITHOUT ROWID""",
@@ -2053,25 +2609,52 @@ class DashboardDB:
                 """CREATE VIEW IF NOT EXISTS usage_records AS
                     SELECT r.logical_key AS record_key, lower(hex(r.logical_key)) AS request_id,
                         '' AS source_path, 0 AS source_line, NULL AS response_id,
-                        s.thread_key AS thread_id, s.timestamp, s.day, s.hour,
+                        COALESCE(ht.thread_key, s.thread_key) AS thread_id, s.timestamp, s.day, s.hour,
                         c.provider, c.provider AS provider_label, c.model, c.workspace,
                         s.input_tokens, s.output_tokens, s.cached_input_tokens,
                         s.cache_write_input_tokens, s.reasoning_output_tokens, s.total_tokens,
-                        s.source_kind, s.api_call_count, s.hermes_metadata,
-                        s.speed_group_key, s.speed_output_tokens, s.speed_duration_ms,
+                        s.source_kind, s.api_call_count,
+                        COALESCE(NULLIF(s.hermes_metadata, ''), '{}') AS hermes_metadata,
+                        COALESCE(sg.speed_group_key, s.speed_group_key) AS speed_group_key,
+                        s.speed_output_tokens, s.speed_duration_ms,
                         s.request_duration_estimate_ms, s.request_output_tokens_per_second_estimate,
                         s.request_timing_source, s.request_speed_exclusion_reason,
                         s.context_window_tokens, s.context_input_tokens, s.context_observed_at,
                         s.cache_read_available, s.cache_write_available, s.ttft_ms,
-                        s.thread_key, s.parent_thread_key, s.task_id, s.agent_role,
+                        COALESCE(ht.thread_key, s.thread_key) AS thread_key,
+                        COALESCE(ht.parent_thread_key, s.parent_thread_key) AS parent_thread_key,
+                        COALESCE(ht.task_id, s.task_id) AS task_id, s.agent_role,
                         s.speed_exclusion_reason, s.pricing_status,
                         COALESCE(p.snapshot_json,s.rate_snapshot) AS rate_snapshot,
                         s.cost_multiplier, s.cost_before_discount_usd, s.cost_after_discount_usd,
-                        s.cost_breakdown_before_discount, s.cache_savings_before_discount_usd,
+                        CASE
+                            WHEN s.cost_breakdown_before_discount != '' THEN s.cost_breakdown_before_discount
+                            WHEN s.pricing_status IN ('priced', 'free')
+                                 AND COALESCE(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.cost_origin'), '') <> 'hermes_reported'
+                                 AND json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.input') IS NOT NULL
+                            THEN CASE
+                                WHEN s.source_kind = 'hermes' THEN json_object(
+                                    'input', MAX(s.input_tokens, 0) * CAST(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.input') AS REAL) / 1000000.0,
+                                    'cached_input', MAX(s.cached_input_tokens, 0) * CAST(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.cached_input') AS REAL) / 1000000.0,
+                                    'cache_write', MAX(s.cache_write_input_tokens, 0) * CAST(COALESCE(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.cache_write'), 0.0) AS REAL) / 1000000.0,
+                                    'output', MAX(s.output_tokens, 0) * CAST(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.output') AS REAL) / 1000000.0
+                                )
+                                ELSE json_object(
+                                    'input', MAX(MAX(s.input_tokens, 0) - MIN(MAX(s.cached_input_tokens, 0), MAX(s.input_tokens, 0)) - MIN(MAX(s.cache_write_input_tokens, 0), MAX(s.input_tokens, 0) - MIN(MAX(s.cached_input_tokens, 0), MAX(s.input_tokens, 0))), 0) * CAST(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.input') AS REAL) / 1000000.0,
+                                    'cached_input', MIN(MAX(s.cached_input_tokens, 0), MAX(s.input_tokens, 0)) * CAST(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.cached_input') AS REAL) / 1000000.0,
+                                    'cache_write', MIN(MAX(s.cache_write_input_tokens, 0), MAX(s.input_tokens, 0) - MIN(MAX(s.cached_input_tokens, 0), MAX(s.input_tokens, 0))) * CAST(COALESCE(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.cache_write'), 0.0) AS REAL) / 1000000.0,
+                                    'output', MAX(s.output_tokens, 0) * CAST(json_extract(COALESCE(NULLIF(p.snapshot_json, ''), NULLIF(s.rate_snapshot, '')), '$.output') AS REAL) / 1000000.0
+                                )
+                            END
+                            ELSE json_object('input', NULL, 'cached_input', NULL, 'cache_write', NULL, 'output', NULL)
+                        END AS cost_breakdown_before_discount,
+                        s.cache_savings_before_discount_usd,
                         s.cache_savings_after_discount_usd
                     FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
                     JOIN history_contexts c ON c.id=s.context_id
-                    LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id""",
+                    LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                    LEFT JOIN history_threads ht ON ht.id=s.thread_ref_id
+                    LEFT JOIN history_speed_groups sg ON sg.id=s.speed_group_id""",
             ]
             # Existing ledgers are preserved. Changed parser version makes
             # available logs rescan once, filling timing without clearing use.
@@ -2092,15 +2675,17 @@ class DashboardDB:
                     "thread_key": "TEXT",
                     "parent_thread_key": "TEXT",
                     "task_id": "TEXT",
+                    "thread_ref_id": "INTEGER",
+                    "speed_group_id": "INTEGER",
                     "agent_role": "TEXT NOT NULL DEFAULT 'unknown'",
                     "speed_exclusion_reason": "TEXT",
                     "pricing_status": "TEXT NOT NULL DEFAULT 'unpriced'",
-                    "rate_snapshot": "TEXT NOT NULL DEFAULT '{}'",
+                    "rate_snapshot": "TEXT NOT NULL DEFAULT ''",
                     "rate_snapshot_id": "INTEGER",
                     "cost_multiplier": "REAL NOT NULL DEFAULT 1",
                     "cost_before_discount_usd": "REAL",
                     "cost_after_discount_usd": "REAL",
-                    "cost_breakdown_before_discount": "TEXT NOT NULL DEFAULT '{}'",
+                    "cost_breakdown_before_discount": "TEXT NOT NULL DEFAULT ''",
                     "cache_savings_before_discount_usd": "REAL",
                     "cache_savings_after_discount_usd": "REAL",
                 }
@@ -2111,13 +2696,15 @@ class DashboardDB:
                         self._connection.execute(
                             "ALTER TABLE history_snapshots ADD COLUMN %s %s" % (column, definition))
             self._connection.execute("DROP VIEW IF EXISTS usage_records")
-            compact_indexes = self._connection.execute("""
+            compact_indexes = bool(self._connection.execute("""
                 SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='history_snapshots'
-                AND name IN ('idx_history_task','idx_history_thread') LIMIT 1
-            """).fetchone()
+                AND name IN ('idx_history_task','idx_history_thread','idx_history_timestamp','idx_history_tokens') LIMIT 1
+            """).fetchone())
             if compact_indexes:
                 self._connection.execute("DROP INDEX IF EXISTS idx_history_task")
                 self._connection.execute("DROP INDEX IF EXISTS idx_history_thread")
+                self._connection.execute("DROP INDEX IF EXISTS idx_history_timestamp")
+                self._connection.execute("DROP INDEX IF EXISTS idx_history_tokens")
             for statement in statements:
                 self._connection.execute(statement)
             if not self._connection.execute(
@@ -2128,19 +2715,99 @@ class DashboardDB:
                     ("auto_scan", "1"), ("scan_interval_seconds", str(DEFAULT_SCAN_INTERVAL_SECONDS)),
                     ("scan_defaults_60s_v1", "1"),
                 ])
-            # Deduplicate immutable rate objects while keeping the full JSON
-            # available through usage_records and the request APIs.
+            # Deduplicate immutable rate, thread, speed-group, and derivable breakdown
+            # columns using set-based SQL / bounded batches to keep RAM low on large DBs.
             if "history_snapshots" in tables:
-                for snapshot_row in self._connection.execute("""SELECT id,rate_snapshot
-                    FROM history_snapshots WHERE rate_snapshot_id IS NULL
-                    AND rate_snapshot NOT IN ('', '{}')""").fetchall():
-                    snapshot_data = self._json_object(snapshot_row["rate_snapshot"])
-                    if not snapshot_data:
-                        continue
-                    rate_id = self._pricing_snapshot_id(snapshot_data)
-                    self._connection.execute("""UPDATE history_snapshots
-                        SET rate_snapshot='{}',rate_snapshot_id=? WHERE id=?""",
-                        (rate_id, snapshot_row["id"]))
+                compacted_rows = False
+                # 1. Deduplicate inline rate_snapshot JSON in bounded batches.
+                last_rate_id = 0
+                while True:
+                    batch = self._connection.execute("""SELECT id, rate_snapshot
+                        FROM history_snapshots
+                        WHERE id > ? AND rate_snapshot_id IS NULL
+                          AND rate_snapshot NOT IN ('', '{}')
+                        ORDER BY id LIMIT 5000""", (last_rate_id,)).fetchall()
+                    if not batch:
+                        break
+                    last_rate_id = int(batch[-1][0])
+                    updates: List[Tuple[int, int]] = []
+                    for snap_id, raw_rate in batch:
+                        snapshot_data = self._json_object(raw_rate)
+                        if not snapshot_data:
+                            continue
+                        updates.append((self._pricing_snapshot_id(snapshot_data), snap_id))
+                    if updates:
+                        self._connection.executemany(
+                            "UPDATE history_snapshots SET rate_snapshot='', rate_snapshot_id=? WHERE id=?",
+                            updates)
+                        compacted_rows = True
+                # 2. Deduplicate speed_group_key via set-based SQL (zero Python row buffering).
+                sg_ins = self._connection.execute("""INSERT OR IGNORE INTO history_speed_groups(speed_group_key)
+                    SELECT DISTINCT speed_group_key FROM history_snapshots
+                    WHERE speed_group_id IS NULL AND speed_group_key IS NOT NULL""")
+                sg_upd = self._connection.execute("""UPDATE history_snapshots
+                    SET speed_group_id=(SELECT id FROM history_speed_groups
+                                        WHERE speed_group_key=history_snapshots.speed_group_key),
+                        speed_group_key=NULL
+                    WHERE speed_group_id IS NULL AND speed_group_key IS NOT NULL""")
+                if sg_ins.rowcount or sg_upd.rowcount:
+                    compacted_rows = True
+                # 3. Deduplicate (thread_key, parent_thread_key, task_id) via distinct triples + temp map.
+                distinct_threads = self._connection.execute("""SELECT DISTINCT thread_key, parent_thread_key, task_id
+                    FROM history_snapshots
+                    WHERE thread_ref_id IS NULL
+                      AND (thread_key IS NOT NULL OR parent_thread_key IS NOT NULL OR task_id IS NOT NULL)""").fetchall()
+                if distinct_threads:
+                    self._connection.execute("""CREATE TEMP TABLE IF NOT EXISTS _mig_threads (
+                        k_thread TEXT NOT NULL, k_parent TEXT NOT NULL, k_task TEXT NOT NULL,
+                        ref_id INTEGER NOT NULL,
+                        PRIMARY KEY(k_thread, k_parent, k_task)) WITHOUT ROWID""")
+                    self._connection.execute("DELETE FROM _mig_threads")
+                    map_rows = []
+                    for tk, ptk, tid in distinct_threads:
+                        ref_id = self._thread_ref_id(tk, ptk, tid)
+                        if ref_id is not None:
+                            map_rows.append((
+                                "\x00" if tk is None else tk,
+                                "\x00" if ptk is None else ptk,
+                                "\x00" if tid is None else tid,
+                                ref_id,
+                            ))
+                    if map_rows:
+                        self._connection.executemany(
+                            "INSERT OR REPLACE INTO _mig_threads VALUES (?,?,?,?)", map_rows)
+                        t_upd = self._connection.execute("""UPDATE history_snapshots
+                            SET thread_ref_id=(SELECT m.ref_id FROM _mig_threads m
+                                WHERE m.k_thread=COALESCE(history_snapshots.thread_key, char(0))
+                                  AND m.k_parent=COALESCE(history_snapshots.parent_thread_key, char(0))
+                                  AND m.k_task=COALESCE(history_snapshots.task_id, char(0))),
+                                thread_key=NULL,
+                                parent_thread_key=NULL,
+                                task_id=CASE WHEN source_kind='hermes' THEN task_id ELSE NULL END
+                            WHERE thread_ref_id IS NULL
+                              AND (thread_key IS NOT NULL OR parent_thread_key IS NOT NULL OR task_id IS NOT NULL)""")
+                        if t_upd.rowcount:
+                            compacted_rows = True
+                    self._connection.execute("DROP TABLE IF EXISTS _mig_threads")
+                # 4. Clear derivable cost_breakdown_before_discount & normalize empty hermes_metadata.
+                cur = self._connection.execute("""UPDATE history_snapshots
+                    SET cost_breakdown_before_discount='', rate_snapshot=''
+                    WHERE rate_snapshot_id IS NOT NULL
+                      AND (cost_breakdown_before_discount != '' OR rate_snapshot != '')""")
+                if cur.rowcount:
+                    compacted_rows = True
+                hm_cur = self._connection.execute(
+                    "UPDATE history_snapshots SET hermes_metadata='{}' WHERE hermes_metadata=''")
+                if hm_cur.rowcount:
+                    compacted_rows = True
+                if compact_backup is not None:
+                    self._connection.execute(
+                        "INSERT OR REPLACE INTO history_meta(key,value) VALUES ('pre_compact_backup', ?)",
+                        (str(compact_backup),))
+                    if self.database_migration is None:
+                        self.database_migration = {"status": "storage_compacted", "backup": str(compact_backup)}
+                if compacted_rows:
+                    compact_indexes = True
             if migrating:
                 if "source_files" in tables:
                     for row in self._connection.execute("SELECT * FROM legacy_source_files").fetchall():
@@ -2205,6 +2872,7 @@ class DashboardDB:
             self._connection.commit()
         except Exception:
             self._connection.rollback()
+            self._clear_write_caches()
             raise
         # One-time physical compaction also enables automatic page reclamation.
         if self._connection.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
@@ -2268,46 +2936,63 @@ class DashboardDB:
 
     @staticmethod
     def _snapshot_rank(row):
-        if 'source_kind' in row.keys() and row['source_kind'] == 'hermes':
+        keys = row.keys()
+        if 'source_kind' in keys and row['source_kind'] == 'hermes':
             return (row['timestamp'], row['id'])
-        return (row["total_tokens"], sum(bool(row[key]) for key in
-                ("cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens")),
-                sum(row[key] not in (None, "", "unknown", "Unknown") for key in
-                    ("model", "provider", "workspace")),
-                bool(row["speed_group_key"]) if "speed_group_key" in row.keys() else False,
+        has_speed = bool(
+            (row["speed_group_key"] if "speed_group_key" in keys else None)
+            or (row["speed_group_id"] if "speed_group_id" in keys else None)
+        )
+        return (row["total_tokens"],
+                int(bool(row["cached_input_tokens"]))
+                + int(bool(row["cache_write_input_tokens"]))
+                + int(bool(row["reasoning_output_tokens"])),
+                int(row["model"] not in (None, "", "unknown", "Unknown"))
+                + int(row["provider"] not in (None, "", "unknown", "Unknown"))
+                + int(row["workspace"] not in (None, "", "unknown", "Unknown")),
+                has_speed,
                 row["request_duration_estimate_ms"] is not None
-                    if "request_duration_estimate_ms" in row.keys() else False,
-                sum(row[key] is not None for key in
-                    ("context_window_tokens", "context_input_tokens", "context_observed_at")
-                    if key in row.keys()),
+                    if "request_duration_estimate_ms" in keys else False,
+                (int(row["context_window_tokens"] is not None) if "context_window_tokens" in keys else 0)
+                + (int(row["context_input_tokens"] is not None) if "context_input_tokens" in keys else 0)
+                + (int(row["context_observed_at"] is not None) if "context_observed_at" in keys else 0),
                 row["timestamp"],
-                row["source_line"] if "source_line" in row.keys() else 0,
-                row["source_path"] if "source_path" in row.keys() else "")
+                row["source_line"] if "source_line" in keys else 0,
+                row["source_path"] if "source_path" in keys else "")
 
     def _store_snapshot(self, key, row, force_reprice=False, preserve_pricing=False):
-        if 'hermes_metadata' in row.keys() and row['source_kind'] == 'hermes':
-            row = dict(self._json_object(row['hermes_metadata']), **dict(row))
-        context = (row["provider"], row["model"], row["workspace"])
-        self._connection.execute("INSERT OR IGNORE INTO history_contexts(provider,model,workspace) VALUES (?,?,?)",
-                                 context)
-        context_id = self._connection.execute(
-            "SELECT id FROM history_contexts WHERE provider=? AND model=? AND workspace=?", context).fetchone()[0]
-        tokens = tuple(int(row[name]) for name in self._token_columns())
         columns = set(row.keys())
         source_kind = row['source_kind'] if 'source_kind' in columns else 'codex'
+        if 'hermes_metadata' in columns and source_kind == 'hermes':
+            row = dict(_unpack_hermes_meta(row['hermes_metadata']), **dict(row))
+            columns = set(row.keys())
+        context = (row["provider"], row["model"], row["workspace"])
+        context_id = self._context_id(context)
+        tokens = (
+            int(row["input_tokens"]), int(row["output_tokens"]), int(row["cached_input_tokens"]),
+            int(row["cache_write_input_tokens"]), int(row["reasoning_output_tokens"]), int(row["total_tokens"]),
+        )
         api_call_count = int(row['api_call_count']) if source_kind == 'hermes' else 1
-        hermes_metadata = json.dumps({name: row.get(name) for name in (
-            'session_id', 'task', 'profile_name', 'workspace_source', 'billing_provider',
-            'billing_base_url', 'billing_mode', 'cost_status', 'cost_source',
-            'hermes_estimated_cost_usd', 'hermes_actual_cost_usd', 'first_seen', 'last_seen',
-            'source_identity')}, ensure_ascii=False, sort_keys=True) if source_kind == 'hermes' else '{}'
+        hermes_meta_dict: Optional[Dict[str, Any]] = None
+        if source_kind == 'hermes':
+            hermes_meta_dict = {name: row.get(name) for name in _HERMES_META_KEYS}
+            hermes_metadata = json.dumps(hermes_meta_dict, ensure_ascii=False, sort_keys=True)
+        else:
+            hermes_metadata = '{}'
         speed = (row["speed_group_key"], row["speed_output_tokens"], row["speed_duration_ms"]) \
             if "speed_group_key" in columns else (None, 0, 0.0)
-        request_timing = tuple(row[name] if name in columns else None for name in (
-            "request_duration_estimate_ms", "request_output_tokens_per_second_estimate",
-            "request_timing_source", "request_speed_exclusion_reason"))
-        context_fields = tuple(row[name] if name in columns else None for name in (
-            "context_window_tokens", "context_input_tokens", "context_observed_at"))
+        speed_group_id = self._speed_group_id(speed[0])
+        request_timing = (
+            row["request_duration_estimate_ms"] if "request_duration_estimate_ms" in columns else None,
+            row["request_output_tokens_per_second_estimate"] if "request_output_tokens_per_second_estimate" in columns else None,
+            row["request_timing_source"] if "request_timing_source" in columns else None,
+            row["request_speed_exclusion_reason"] if "request_speed_exclusion_reason" in columns else None,
+        )
+        context_fields = (
+            row["context_window_tokens"] if "context_window_tokens" in columns else None,
+            row["context_input_tokens"] if "context_input_tokens" in columns else None,
+            row["context_observed_at"] if "context_observed_at" in columns else None,
+        )
         raw_thread = row["thread_id"] if "thread_id" in columns else None
         raw_parent = row["parent_thread_id"] if "parent_thread_id" in columns else None
         thread_key = row["thread_key"] if "thread_key" in columns else None
@@ -2322,29 +3007,41 @@ class DashboardDB:
         elif thread_key:
             agent_role = "subagent" if parent_thread_key else "main"
             task_id = row["task_id"] if "task_id" in columns and row["task_id"] else (parent_thread_key or thread_key)
-            self._connection.execute("""INSERT INTO thread_relationships
-                (thread_key,parent_thread_key,agent_role,updated_at) VALUES (?,?,?,?)
-                ON CONFLICT(thread_key) DO UPDATE SET
-                    parent_thread_key=COALESCE(excluded.parent_thread_key,thread_relationships.parent_thread_key),
-                    agent_role=CASE WHEN excluded.agent_role='unknown' THEN thread_relationships.agent_role
-                                    ELSE excluded.agent_role END,
-                    updated_at=excluded.updated_at""",
-                (thread_key, parent_thread_key, agent_role, _now_iso()))
+            cached_rel = self._thread_rel_cache.get(thread_key)
+            eff_parent = parent_thread_key if parent_thread_key is not None else (cached_rel[0] if cached_rel else None)
+            eff_role = cached_rel[1] if (cached_rel and agent_role == "unknown") else agent_role
+            if cached_rel != (eff_parent, eff_role):
+                self._connection.execute("""INSERT INTO thread_relationships
+                    (thread_key,parent_thread_key,agent_role,updated_at) VALUES (?,?,?,?)
+                    ON CONFLICT(thread_key) DO UPDATE SET
+                        parent_thread_key=COALESCE(excluded.parent_thread_key,thread_relationships.parent_thread_key),
+                        agent_role=CASE WHEN excluded.agent_role='unknown' THEN thread_relationships.agent_role
+                                        ELSE excluded.agent_role END,
+                        updated_at=excluded.updated_at""",
+                    (thread_key, parent_thread_key, agent_role, _now_iso()))
+                self._thread_rel_cache[thread_key] = (eff_parent, eff_role)
         else:
             agent_role = "unknown"
             task_id = None
+        thread_ref_id = self._thread_ref_id(thread_key, parent_thread_key, task_id)
         cache_read_available = int(bool(row["cache_read_available"])) if "cache_read_available" in columns else 0
         cache_write_available = int(bool(row["cache_write_available"])) if "cache_write_available" in columns else 0
         ttft_ms = row["ttft_ms"] if "ttft_ms" in columns else None
         exclusion = row["speed_exclusion_reason"] if "speed_exclusion_reason" in columns else None
-        previous = self._connection.execute("""SELECT s.*,
-            COALESCE(p.snapshot_json,s.rate_snapshot) AS effective_rate_snapshot
-            FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
-            LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
-            WHERE r.logical_key=?""", (key,)).fetchone()
-        frozen_snapshot = self._json_object(previous["effective_rate_snapshot"]) if previous else {}
-        if force_reprice:
-            frozen_snapshot = {}
+        frozen_snapshot: Dict[str, Any] = {}
+        if not force_reprice and not preserve_pricing:
+            if self._batch_existing_rates is not None:
+                prev_raw = self._batch_existing_rates.get(key)
+                if prev_raw:
+                    frozen_snapshot = self._json_object(prev_raw)
+            else:
+                previous = self._connection.execute("""SELECT
+                    COALESCE(p.snapshot_json,s.rate_snapshot) AS effective_rate_snapshot
+                    FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
+                    LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                    WHERE r.logical_key=?""", (key,)).fetchone()
+                if previous:
+                    frozen_snapshot = self._json_object(previous[0])
         if preserve_pricing:
             # A derived-token migration must not reprice old self-reported
             # amounts, even if this release newly recognizes their model.
@@ -2353,33 +3050,48 @@ class DashboardDB:
                 'cost_after_discount_usd', 'cache_savings_before_discount_usd',
                 'cache_savings_after_discount_usd')}
             quote['rate_snapshot'] = self._json_object(row['rate_snapshot'])
-            quote['cost_breakdown_before_discount'] = self._json_object(row['cost_breakdown_before_discount'])
+            raw_bd = self._json_object(row['cost_breakdown_before_discount']) if 'cost_breakdown_before_discount' in columns else {}
+            if not raw_bd and quote['rate_snapshot']:
+                raw_bd = compute_cost_breakdown(
+                    quote['rate_snapshot'], tokens[0], tokens[2], tokens[3], tokens[1],
+                    aggregate=source_kind == 'hermes')
+            quote['cost_breakdown_before_discount'] = raw_bd
         else:
             quote = self._quote_for_usage(
                 row["model"], row["provider"], row["timestamp"], tokens[0], tokens[2], tokens[3], tokens[1],
                 rate_snapshot=frozen_snapshot or None, aggregate=source_kind == 'hermes',
-                hermes_metadata=self._json_object(hermes_metadata))
+                hermes_metadata=hermes_meta_dict)
+        rate_json = json.dumps(quote["rate_snapshot"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        breakdown_json = json.dumps(
+            quote.get("cost_breakdown_before_discount") or {},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+        rate_snapshot_id = self._pricing_snapshot_id(quote["rate_snapshot"], encoded=rate_json)
         pricing_fields = (
-            quote["pricing_status"],
-            json.dumps(quote["rate_snapshot"], ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            quote["pricing_status"], rate_json,
             quote["cost_multiplier"], quote["cost_before_discount_usd"], quote["cost_after_discount_usd"],
-            json.dumps(quote["cost_breakdown_before_discount"], ensure_ascii=False, sort_keys=True,
-                       separators=(",", ":")), quote["cache_savings_before_discount_usd"],
+            breakdown_json, quote["cache_savings_before_discount_usd"],
             quote["cache_savings_after_discount_usd"],
         )
-        rate_snapshot_id = self._pricing_snapshot_id(quote["rate_snapshot"])
+        # Preserve the exact 32-byte SHA-256 fingerprint format from 1.8.8 so
+        # upgraded databases never create duplicate snapshots on incremental rescan.
         fingerprint = hashlib.sha256(key + json.dumps(
             [*context, row["timestamp"], *tokens, *([*speed] if speed[0] else []),
              cache_read_available, cache_write_available, ttft_ms, thread_key, parent_thread_key,
              task_id, agent_role, exclusion, *request_timing, *context_fields, *pricing_fields,
              source_kind, api_call_count, hermes_metadata], ensure_ascii=False, sort_keys=True,
-             separators=(",", ":")).encode("utf-8")).digest()
-        _, day, hour = _parse_timestamp(row["timestamp"], timezone=self.timezone)
-        self._connection.execute("""INSERT OR IGNORE INTO history_snapshots
+            separators=(",", ":")).encode("utf-8")).digest()
+        if self._batch_existing_rates is not None and "day" in columns and "hour" in columns and row["day"] and row["hour"] is not None:
+            day = str(row["day"])
+            hour = int(row["hour"])
+        else:
+            _, day, hour = _parse_timestamp(row["timestamp"], timezone=self.timezone)
+        stored_task_id = task_id if source_kind == 'hermes' else None
+        cursor = self._connection.execute("""INSERT OR IGNORE INTO history_snapshots
             (fingerprint,context_id,timestamp,day,hour,input_tokens,output_tokens,cached_input_tokens,
              cache_write_input_tokens,reasoning_output_tokens,total_tokens,
-             speed_group_key,speed_output_tokens,speed_duration_ms,cache_read_available,
-             cache_write_available,ttft_ms,thread_key,parent_thread_key,task_id,agent_role,
+             speed_group_key,speed_group_id,speed_output_tokens,speed_duration_ms,cache_read_available,
+             cache_write_available,ttft_ms,thread_key,parent_thread_key,task_id,thread_ref_id,agent_role,
              speed_exclusion_reason,pricing_status,rate_snapshot,rate_snapshot_id,cost_multiplier,
              cost_before_discount_usd,cost_after_discount_usd,cost_breakdown_before_discount,
              cache_savings_before_discount_usd,cache_savings_after_discount_usd,
@@ -2387,30 +3099,59 @@ class DashboardDB:
              request_timing_source,request_speed_exclusion_reason,
              context_window_tokens,context_input_tokens,context_observed_at,
              source_kind,api_call_count,hermes_metadata)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (fingerprint, context_id, row["timestamp"], day, hour, *tokens, speed[0], speed[1], speed[2] or 0,
-             cache_read_available, cache_write_available, ttft_ms, thread_key, parent_thread_key,
-             task_id, agent_role, exclusion, pricing_fields[0], "{}", rate_snapshot_id,
-             *pricing_fields[2:], *request_timing, *context_fields,
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (fingerprint, context_id, row["timestamp"], day, hour, *tokens,
+             None, speed_group_id, speed[1], speed[2] or 0,
+             cache_read_available, cache_write_available, ttft_ms,
+             None, None, stored_task_id, thread_ref_id, agent_role,
+             exclusion, quote["pricing_status"], "", rate_snapshot_id,
+             quote["cost_multiplier"], quote["cost_before_discount_usd"], quote["cost_after_discount_usd"], "",
+             quote["cache_savings_before_discount_usd"], quote["cache_savings_after_discount_usd"],
+             *request_timing, *context_fields,
              source_kind, api_call_count, hermes_metadata))
-        return self._connection.execute(
-            "SELECT id FROM history_snapshots WHERE fingerprint=?", (fingerprint,)).fetchone()[0]
+        if cursor.rowcount == 1 and cursor.lastrowid:
+            snapshot_id = int(cursor.lastrowid)
+        else:
+            snapshot_id = int(self._connection.execute(
+                "SELECT id FROM history_snapshots WHERE fingerprint=?", (fingerprint,)).fetchone()[0])
+        if self._batch_snapshot_rows is not None:
+            self._batch_snapshot_rows[snapshot_id] = {
+                "id": snapshot_id, "source_kind": source_kind, "timestamp": row["timestamp"],
+                "total_tokens": tokens[5], "cached_input_tokens": tokens[2],
+                "cache_write_input_tokens": tokens[3], "reasoning_output_tokens": tokens[4],
+                "model": context[1], "provider": context[0], "workspace": context[2],
+                "speed_group_key": speed[0], "speed_group_id": speed_group_id,
+                "request_duration_estimate_ms": request_timing[0],
+                "context_window_tokens": context_fields[0], "context_input_tokens": context_fields[1],
+                "context_observed_at": context_fields[2],
+            }
+        return snapshot_id
 
     def _snapshot(self, snapshot_id):
+        if self._batch_snapshot_rows is not None:
+            cached = self._batch_snapshot_rows.get(snapshot_id)
+            if cached is not None:
+                return cached
         return self._connection.execute("""SELECT s.*, c.provider,c.model,c.workspace
             FROM history_snapshots s JOIN history_contexts c ON c.id=s.context_id WHERE s.id=?""",
             (snapshot_id,)).fetchone()
 
     def _store_source(self, file_id, key, snapshot_id, line):
-        previous = self._connection.execute("""SELECT snapshot_id, source_line FROM history_sources
-            WHERE file_id=? AND logical_key=?""", (file_id, key)).fetchone()
-        candidate = dict(self._snapshot(snapshot_id), source_line=line)
+        fresh_map = self._batch_fresh_files.get(file_id) if self._batch_fresh_files is not None else None
+        if fresh_map is not None:
+            previous = fresh_map.get(key)
+        else:
+            previous = self._connection.execute("""SELECT snapshot_id, source_line FROM history_sources
+                WHERE file_id=? AND logical_key=?""", (file_id, key)).fetchone()
         if previous:
+            candidate = dict(self._snapshot(snapshot_id), source_line=line)
             prior = dict(self._snapshot(previous[0]), source_line=previous[1])
             if self._snapshot_rank(prior) > self._snapshot_rank(candidate):
                 return
         self._connection.execute("INSERT OR REPLACE INTO history_sources VALUES (?,?,?,?)",
                                  (file_id, key, snapshot_id, line))
+        if fresh_map is not None:
+            fresh_map[key] = (snapshot_id, line)
 
     def _retain_snapshot(self, key, snapshot_id):
         previous = self._connection.execute("SELECT retained_snapshot_id FROM history_requests WHERE logical_key=?",
@@ -2426,41 +3167,79 @@ class DashboardDB:
         # A missing request means source cleanup, not negative usage. Keep one
         # representative, not every deleted file, path, line or old snapshot.
         keys = set()
-        for row in self._connection.execute("SELECT * FROM history_sources WHERE file_id=?", (file_id,)).fetchall():
-            key = row["logical_key"]
+        for row in self._connection.execute("SELECT logical_key, snapshot_id FROM history_sources WHERE file_id=?", (file_id,)).fetchall():
+            key = row[0]
             keys.add(key)
             if key not in keep_keys and not retire_missing:
-                self._retain_snapshot(key, row["snapshot_id"])
+                self._retain_snapshot(key, row[1])
         self._connection.execute("DELETE FROM history_sources WHERE file_id=?", (file_id,))
         return keys
 
     def _rebuild_logical_records(self, logical_keys) -> None:
-        for key in set(logical_keys):
-            candidates = self._connection.execute("""SELECT s.*, c.provider,c.model,c.workspace,
-                refs.source_line, f.path AS source_path FROM history_sources refs
+        unique_keys = list(set(logical_keys))
+        if not unique_keys:
+            return
+        upserts: List[Tuple[bytes, int, Optional[int]]] = []
+        deletes: List[Tuple[bytes]] = []
+        chunk_size = 400
+        for start in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[start:start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            by_key: Dict[bytes, List[Any]] = {k: [] for k in chunk}
+            for row in self._connection.execute(f"""SELECT refs.logical_key, s.id, s.source_kind,
+                s.total_tokens, s.cached_input_tokens, s.cache_write_input_tokens,
+                s.reasoning_output_tokens, c.model, c.provider, c.workspace,
+                s.speed_group_key, s.speed_group_id, s.request_duration_estimate_ms,
+                s.context_window_tokens, s.context_input_tokens, s.context_observed_at,
+                s.timestamp, refs.source_line, f.path AS source_path
+                FROM history_sources refs
                 JOIN history_snapshots s ON s.id=refs.snapshot_id
-                JOIN history_contexts c ON c.id=s.context_id JOIN source_files f ON f.id=refs.file_id
-                WHERE refs.logical_key=?""", (key,)).fetchall()
-            retained = self._connection.execute(
-                "SELECT retained_snapshot_id FROM history_requests WHERE logical_key=?", (key,)).fetchone()
-            retained_id = retained[0] if retained else None
-            if retained_id:
-                candidates.append(self._snapshot(retained_id))
-            if not candidates:
-                self._connection.execute("DELETE FROM history_requests WHERE logical_key=?", (key,))
-                continue
-            winner = max(candidates, key=self._snapshot_rank)
-            self._connection.execute("""INSERT INTO history_requests VALUES (?,?,?)
-                ON CONFLICT(logical_key) DO UPDATE SET snapshot_id=excluded.snapshot_id""",
-                (key, winner["id"], retained_id))
+                JOIN history_contexts c ON c.id=s.context_id
+                JOIN source_files f ON f.id=refs.file_id
+                WHERE refs.logical_key IN ({placeholders})""", chunk).fetchall():
+                by_key[row["logical_key"]].append(row)
+            retained_map: Dict[bytes, int] = {}
+            for row in self._connection.execute(
+                f"SELECT logical_key, retained_snapshot_id FROM history_requests WHERE logical_key IN ({placeholders}) AND retained_snapshot_id IS NOT NULL",
+                chunk,
+            ).fetchall():
+                retained_map[row[0]] = row[1]
+            for key in chunk:
+                candidates = by_key[key]
+                retained_id = retained_map.get(key)
+                if retained_id:
+                    candidates.append(self._snapshot(retained_id))
+                if not candidates:
+                    deletes.append((key,))
+                    continue
+                winner = candidates[0] if len(candidates) == 1 else max(candidates, key=self._snapshot_rank)
+                upserts.append((key, winner["id"], retained_id))
+        if deletes:
+            self._connection.executemany("DELETE FROM history_requests WHERE logical_key=?", deletes)
+        if upserts:
+            self._connection.executemany("""INSERT INTO history_requests VALUES (?,?,?)
+                ON CONFLICT(logical_key) DO UPDATE SET snapshot_id=excluded.snapshot_id""", upserts)
 
     def _collect_unused_snapshots(self):
-        self._connection.execute("""DELETE FROM history_snapshots WHERE id NOT IN (
+        cur = self._connection.execute("""DELETE FROM history_snapshots WHERE id NOT IN (
             SELECT snapshot_id FROM history_requests UNION SELECT retained_snapshot_id FROM history_requests
             WHERE retained_snapshot_id IS NOT NULL UNION SELECT snapshot_id FROM history_sources)""")
-        self._connection.execute("DELETE FROM history_contexts WHERE id NOT IN (SELECT context_id FROM history_snapshots)")
-        self._connection.execute("""DELETE FROM pricing_snapshots WHERE id NOT IN (
-            SELECT rate_snapshot_id FROM history_snapshots WHERE rate_snapshot_id IS NOT NULL)""")
+        if cur.rowcount or not self._context_cache:
+            c1 = self._connection.execute("DELETE FROM history_contexts WHERE id NOT IN (SELECT context_id FROM history_snapshots)")
+            c2 = self._connection.execute("""DELETE FROM pricing_snapshots WHERE id NOT IN (
+                SELECT rate_snapshot_id FROM history_snapshots WHERE rate_snapshot_id IS NOT NULL)""")
+            c3 = self._connection.execute("""DELETE FROM history_threads WHERE id NOT IN (
+                SELECT thread_ref_id FROM history_snapshots WHERE thread_ref_id IS NOT NULL)""")
+            c4 = self._connection.execute("""DELETE FROM history_speed_groups WHERE id NOT IN (
+                SELECT speed_group_id FROM history_snapshots WHERE speed_group_id IS NOT NULL)""")
+            if c1.rowcount:
+                self._context_cache.clear()
+            if c2.rowcount:
+                self._pricing_snapshot_cache.clear()
+            if c3.rowcount:
+                self._thread_ref_cache.clear()
+            if c4.rowcount:
+                self._speed_group_cache.clear()
 
     def _maintain_storage(self, force=False):
         # Limit WAL and reclaim free pages without rewriting history each poll.
@@ -2503,11 +3282,13 @@ class DashboardDB:
             try:
                 errors = []
                 files_seen = 0
+                resolved_root = root.resolve()
                 # os.walk reports enumeration failures; rglob can suppress them.
-                for directory, _, filenames in os.walk(root, onerror=errors.append):
+                for directory, _, filenames in os.walk(resolved_root, onerror=errors.append):
                     for name in filenames:
                         if name.lower().endswith(".jsonl"):
-                            path = (Path(directory) / name).resolve()
+                            full = os.path.join(directory, name)
+                            path = Path(full).resolve() if os.path.islink(full) else Path(full)
                             found[str(path)] = path
                             files_seen += 1
                 item.update(status="unreadable" if errors else "readable", files_seen=files_seen)
@@ -2587,6 +3368,8 @@ class DashboardDB:
                 result.files_unchanged += 1
                 continue
             with self._lock:
+                self._batch_existing_rates = {}
+                self._batch_snapshot_rows = {}
                 try:
                     self._connection.execute('BEGIN')
                     self._connection.execute('''INSERT INTO source_files
@@ -2595,18 +3378,25 @@ class DashboardDB:
                     file_id = self._connection.execute('SELECT id FROM source_files WHERE path=?', (str(path),)).fetchone()[0]
                     affected = self._detach_source(file_id, retire_missing=True)
                     _, cleanup_before = self._cleanup_meta_locked()
+                    cutoff_str = cleanup_before.isoformat() if cleanup_before else None
+                    path_str = str(path)
+                    source_ident = hashlib.sha256(path_str.encode('utf-8')).hexdigest()
+                    staged = []
                     for row in rows:
-                        if cleanup_before and row['day'] < cleanup_before.isoformat():
+                        if cutoff_str and row['day'] < cutoff_str:
                             continue
-                        identity = [str(path), row['session_id'], row['model'], row['billing_provider'], row['task'] or '']
+                        identity = [path_str, row['session_id'], row['model'], row['billing_provider'], row['task'] or '']
                         key = hashlib.sha256(('hermes\0' + json.dumps(identity)).encode('utf-8')).digest()
-                        row['source_identity'] = hashlib.sha256(str(path).encode('utf-8')).hexdigest()
+                        row['source_identity'] = source_ident
+                        staged.append((key, row))
+                    self._prefetch_existing_rates([k for k, _ in staged])
+                    for key, row in staged:
                         self._store_source(file_id, key, self._store_snapshot(key, row), row['source_line'])
                         affected.add(key)
                     self._connection.execute('''UPDATE source_files SET record_count=(
                         SELECT COUNT(*) FROM history_sources WHERE file_id=?) WHERE id=?''', (file_id, file_id))
                     self._connection.execute('INSERT OR REPLACE INTO hermes_sources VALUES (?,?,?,?)',
-                        (str(path), watermark[0], watermark[1], self.timezone_name))
+                        (path_str, watermark[0], watermark[1], self.timezone_name))
                     self._connection.execute('INSERT OR REPLACE INTO history_meta VALUES (?,?)', (signature_key, source.read_signature))
                     self._rebuild_logical_records(affected)
                     self._collect_unused_snapshots()
@@ -2614,10 +3404,31 @@ class DashboardDB:
                     self._data_version += 1
                 except Exception:
                     self._connection.rollback()
+                    self._clear_write_caches()
                     raise
+                finally:
+                    self._batch_existing_rates = None
+                    self._batch_snapshot_rows = None
             result.files_scanned += 1
             result.hermes_rows_read += len(rows)
             result.records_added += len(rows)
+
+    def _prefetch_existing_rates(self, keys: Sequence[bytes]) -> None:
+        if self._batch_existing_rates is None or not keys:
+            return
+        missing = list({k for k in keys if k not in self._batch_existing_rates})
+        if not missing:
+            return
+        chunk_size = 400
+        for start in range(0, len(missing), chunk_size):
+            chunk = missing[start:start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self._connection.execute(f"""SELECT r.logical_key,
+                COALESCE(p.snapshot_json, s.rate_snapshot)
+                FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id
+                LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                WHERE r.logical_key IN ({placeholders})""", chunk).fetchall():
+                self._batch_existing_rates[row[0]] = row[1]
 
     def _invalidate_append_cache(self):
         self._append_cache.clear()
@@ -2634,7 +3445,77 @@ class DashboardDB:
             groups.setdefault(self._history_key(row), []).append(record)
         return groups
 
-    def _simple_append(self, path, stat, checkpoint):
+    def _parse_one_file(self, path: Path, key: str, stat, previous, checkpoint, force: bool,
+                        parser: RolloutParser):
+        identity = (stat.st_dev, stat.st_ino)
+        signature = (stat.st_mtime_ns, stat.st_size, self.timezone_name, PARSER_SCHEMA_VERSION)
+        if (checkpoint is not None and (not previous or checkpoint.identity != identity
+                or not (checkpoint.signature[1] < stat.st_size <= _APPEND_MAX_BYTES)
+                or checkpoint.signature != tuple(previous[name] for name in
+                    ('mtime_ns', 'size', 'timezone', 'parser_version')))):
+            checkpoint = None
+        fast = self._simple_append(path, stat, checkpoint, parser=parser) if checkpoint else None
+        if fast is not None:
+            try:
+                fast_after = path.stat()
+            except OSError:
+                fast = None
+            else:
+                if (fast_after.st_dev, fast_after.st_ino, fast_after.st_size,
+                        fast_after.st_mtime_ns, fast_after.st_ctime_ns) != (
+                        *identity, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns):
+                    fast = None
+        if fast is None:
+            if checkpoint:
+                records, parse_errors = parser._parse_with_checkpoint(path, checkpoint.signature[1])
+            else:
+                records, parse_errors = parser.parse(path)
+        else:
+            parse_errors = 0
+        try:
+            after = path.stat()
+            same_file = (after.st_dev, after.st_ino) == (stat.st_dev, stat.st_ino)
+            stable = same_file and (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+                stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            grew = after.st_size > stat.st_size and after.st_size >= parser._read_limit and same_file
+        except OSError:
+            stable = grew = False
+        complete = stable and not parser._incomplete_tail
+        invalid_read = parser._read_failed or parser._read_identity != identity
+        incomplete = invalid_read or not complete
+        if invalid_read or not (stable or (grew and fast is None)):
+            return parse_errors, incomplete, None
+        usage_format = 'modern' if parser._has_modern else 'legacy'
+        prefix = parser._prefix
+        clean = complete and not parse_errors and parser._unterminated_line is None
+        candidate = None
+        prior = None
+        groups = fast[0] if fast is not None else self._append_groups(records)
+        if clean and parser._read_limit == stat.st_size:
+            if fast is not None:
+                prior = checkpoint
+                _, digest, lines = fast
+                headers = checkpoint.headers
+            elif prefix is not None:
+                if checkpoint and prefix.compared_digest == checkpoint.digest:
+                    prior = checkpoint
+                digest, lines = prefix.digest.digest(), prefix.lines
+                headers = ()
+                if prefix.simple and prefix.saw_usage and groups:
+                    attribution = self._simple_attribution(records[0])
+                    owner = prefix.headers[0][1]['payload'].get('id', '').strip()
+                    context_owner = prefix.headers[-1][1]['payload'].get('thread_id', owner).strip()
+                    if owner and owner == context_owner == attribution[0] and len(groups) == len(records) and all(
+                            self._simple_attribution(record) == attribution and record.response_id
+                            for record in records):
+                        headers = tuple(prefix.headers)
+            if not force and (fast is not None or prefix is not None) and len(groups) <= _APPEND_MAX_RECORDS \
+                    and (fast is not None or len(records) <= _APPEND_MAX_RECORDS):
+                candidate = _AppendCheckpoint(signature, identity, digest, lines, headers, groups)
+        return parse_errors, incomplete, (key, signature, groups, parse_errors, complete, usage_format, prior, candidate)
+
+    def _simple_append(self, path, stat, checkpoint, *, parser=None):
+        active_parser = parser if parser is not None else self.parser
         previous_size = checkpoint.signature[1]
         tail_size = stat.st_size - previous_size
         if not checkpoint.headers or tail_size > _APPEND_MAX_FAST_TAIL:
@@ -2669,8 +3550,8 @@ class DashboardDB:
                     events.append((line, event))
             if len(events) == len(checkpoint.headers):
                 return None
-            records, errors = self.parser.parse(path, simple_events=events)
-            if errors or self.parser._read_failed or self.parser._read_limit != stat.st_size:
+            records, errors = active_parser.parse(path, simple_events=events)
+            if errors or active_parser._read_failed or active_parser._read_limit != stat.st_size:
                 return None
         except (OSError, ValueError, TypeError):
             return None
@@ -2699,7 +3580,7 @@ class DashboardDB:
             append_epoch = self._append_epoch
             checkpoints = dict(self._append_cache)
             existing = {row["path"]: row for row in self._connection.execute("SELECT * FROM source_files")}
-        prepared = []
+        to_scan = []
         attempted = set()
         for path in files:
             key = str(path)
@@ -2717,81 +3598,44 @@ class DashboardDB:
                 continue
             result.files_scanned += 1
             attempted.add(key)
-            identity = (stat.st_dev, stat.st_ino)
-            checkpoint = checkpoints.get(key)
-            if (checkpoint is not None and (not previous or checkpoint.identity != identity
-                    or not (checkpoint.signature[1] < stat.st_size <= _APPEND_MAX_BYTES)
-                    or checkpoint.signature != tuple(previous[name] for name in
-                        ('mtime_ns', 'size', 'timezone', 'parser_version')))):
-                checkpoint = None
-            fast = self._simple_append(path, stat, checkpoint) if checkpoint else None
-            if fast is not None:
-                # A moving tail must go through the normal growth/retry path.
-                try:
-                    fast_after = path.stat()
-                except OSError:
-                    fast = None
-                else:
-                    if (fast_after.st_dev, fast_after.st_ino, fast_after.st_size,
-                            fast_after.st_mtime_ns, fast_after.st_ctime_ns) != (
-                            *identity, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns):
-                        fast = None
-            if fast is None:
-                if checkpoint:
-                    records, parse_errors = self.parser._parse_with_checkpoint(path, checkpoint.signature[1])
-                else:
-                    records, parse_errors = self.parser.parse(path)
-            else:
-                parse_errors = 0
-            result.parse_errors += parse_errors
-            try:
-                after = path.stat()
-                same_file = (after.st_dev, after.st_ino) == (stat.st_dev, stat.st_ino)
-                stable = same_file and (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
-                    stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-                grew = after.st_size > stat.st_size and after.st_size >= self.parser._read_limit \
-                    and same_file
-            except OSError:
-                stable = grew = False
-            complete = stable and not self.parser._incomplete_tail
-            invalid_read = self.parser._read_failed or self.parser._read_identity != identity
-            if invalid_read or not complete:
-                result.incomplete_files += 1
-            # A growing append-only log has usable committed JSONL records.
-            # Replacements/truncations/read failures need a clean retry.
-            if invalid_read or not (stable or (grew and fast is None)):
-                continue
-            usage_format = 'modern' if self.parser._has_modern else 'legacy'
-            prefix = self.parser._prefix
-            clean = complete and not parse_errors and self.parser._unterminated_line is None
-            candidate = None
-            prior = None
-            groups = fast[0] if fast is not None else self._append_groups(records)
-            if clean and self.parser._read_limit == stat.st_size:
-                if fast is not None:
-                    prior = checkpoint
-                    _, digest, lines = fast
-                    headers = checkpoint.headers
-                elif prefix is not None:
-                    if checkpoint and prefix.compared_digest == checkpoint.digest:
-                        prior = checkpoint
-                    digest, lines = prefix.digest.digest(), prefix.lines
-                    headers = ()
-                    if prefix.simple and prefix.saw_usage and groups:
-                        attribution = self._simple_attribution(records[0])
-                        # One attribution and one stable response per key ensure
-                        # a new usage event cannot revise an old group or sample.
-                        owner = prefix.headers[0][1]['payload'].get('id', '').strip()
-                        context_owner = prefix.headers[-1][1]['payload'].get('thread_id', owner).strip()
-                        if owner and owner == context_owner == attribution[0] and len(groups) == len(records) and all(
-                                self._simple_attribution(record) == attribution and record.response_id
-                                for record in records):
-                            headers = tuple(prefix.headers)
-                if not force and (fast is not None or prefix is not None) and len(groups) <= _APPEND_MAX_RECORDS \
-                        and (fast is not None or len(records) <= _APPEND_MAX_RECORDS):
-                    candidate = _AppendCheckpoint(signature, identity, digest, lines, headers, groups)
-            prepared.append((key, signature, groups, parse_errors, complete, usage_format, prior, candidate))
+            to_scan.append((path, key, stat, previous, checkpoints.get(key)))
+
+        prepared = []
+        # Parallelize multi-file I/O + JSON parsing across worker threads unless
+        # self.parser has been monkey-patched (e.g. in unit tests).
+        parser_patched = (
+            type(self.parser) is not RolloutParser
+            or "parse" in self.parser.__dict__
+            or "_iter_json" in self.parser.__dict__
+            or "_parse_with_checkpoint" in self.parser.__dict__
+        )
+        if len(to_scan) >= 2 and not parser_patched:
+            total_scan_bytes = sum(st.st_size for _, _, st, _, _ in to_scan)
+            max_parallel = 4 if total_scan_bytes > 16 * 1024 * 1024 else 8
+            workers = min(max_parallel, len(to_scan))
+            def _worker(item):
+                p, k, st, prev, cp = item
+                worker_parser = RolloutParser(self.catalog, self.timezone)
+                return self._parse_one_file(p, k, st, prev, cp, force, worker_parser)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for parse_errors, incomplete, entry in pool.map(_worker, to_scan):
+                    result.parse_errors += parse_errors
+                    if incomplete:
+                        result.incomplete_files += 1
+                    if entry is not None:
+                        prepared.append(entry)
+        else:
+            for p, k, st, prev, cp in to_scan:
+                parse_errors, incomplete, entry = self._parse_one_file(p, k, st, prev, cp, force, self.parser)
+                result.parse_errors += parse_errors
+                if incomplete:
+                    result.incomplete_files += 1
+                if entry is not None:
+                    prepared.append(entry)
         with self._lock:
+            self._batch_existing_rates = {}
+            self._batch_snapshot_rows = {}
+            self._batch_fresh_files = {}
             try:
                 self._connection.execute("BEGIN")
                 _cleanup_days, cleanup_before = self._cleanup_meta_locked()
@@ -2836,6 +3680,8 @@ class DashboardDB:
                     writes = ((logical, record) for logical in changed for record in groups[logical])
                     parsed = [(logical, dict(vars(record), **vars(record.usage)))
                               for logical, record in sorted(writes, key=lambda item: item[1].source_line)]
+                    if parsed:
+                        self._prefetch_existing_rates([logical for logical, _ in parsed])
                     if previous and parse_errors:
                         # A damaged rescan cannot prove corrections or legacy retirement.
                         file_id = previous["id"]
@@ -2843,8 +3689,7 @@ class DashboardDB:
                         for logical, row in parsed:
                             if (previous["usage_format"] != "modern" or usage_format != "modern"
                                 or not row["thread_id"] or not row["response_id"]
-                                or logical in affected or self._connection.execute(
-                                    "SELECT 1 FROM history_requests WHERE logical_key=?", (logical,)).fetchone()):
+                                or logical in affected or logical in self._batch_existing_rates):
                                 result.records_skipped += 1
                                 continue
                             self._store_source(file_id, logical, self._store_snapshot(logical, row), row["source_line"])
@@ -2853,11 +3698,13 @@ class DashboardDB:
                         self._connection.execute("""UPDATE source_files SET record_count=(
                             SELECT COUNT(*) FROM history_sources WHERE file_id=?) WHERE id=?""", (file_id, file_id))
                         continue
+                    detached_fresh = False
                     if not delta and previous and (complete or superseded):
                         # Old cumulative telemetry superseded by modern usage
                         # must not survive as a second copy of the same calls.
                         retire = bool(superseded)
                         affected.update(self._detach_source(previous["id"], new_keys, retire))
+                        detached_fresh = True
                     self._connection.execute("""INSERT INTO source_files
                         (path,mtime_ns,size,scanned_at,record_count,timezone,parser_version,usage_format)
                         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
@@ -2868,6 +3715,8 @@ class DashboardDB:
                          self.timezone_name, PARSER_SCHEMA_VERSION if complete and not parse_errors else 0,
                          usage_format))
                     file_id = self._connection.execute("SELECT id FROM source_files WHERE path=?", (key,)).fetchone()[0]
+                    if previous is None or detached_fresh:
+                        self._batch_fresh_files[file_id] = {}
                     for logical, row in parsed:
                         self._store_source(file_id, logical, self._store_snapshot(logical, row), row["source_line"])
                     if not complete:
@@ -2905,13 +3754,24 @@ class DashboardDB:
                 self._maintain_storage()
             except Exception:
                 self._connection.rollback()
+                self._clear_write_caches()
                 raise
+            finally:
+                self._batch_existing_rates = None
+                self._batch_snapshot_rows = None
+                self._batch_fresh_files = None
         return result
 
     def _hermes_interval(self, row):
-        if row['source_kind'] != 'hermes':
-            return None
-        metadata = self._json_object(row['hermes_metadata'])
+        if type(row) is tuple:
+            if row[13] != 'hermes':
+                return None
+            raw_meta = row[15]
+        else:
+            if row['source_kind'] != 'hermes':
+                return None
+            raw_meta = row['hermes_metadata']
+        metadata = self._json_object(raw_meta)
         try:
             first = _dt.datetime.fromtimestamp(float(metadata['first_seen']), self.timezone).date()
             last = _dt.datetime.fromtimestamp(float(metadata['last_seen']), self.timezone).date()
@@ -2926,7 +3786,7 @@ class DashboardDB:
     def _limit_hermes_interval(self, where, params, start):
         # last_seen is already bounded by the existing day predicate. A
         # cumulative row is usable for a range only if its beginning fits too.
-        where.append("(source_kind <> 'hermes' OR CAST(json_extract(hermes_metadata, '$.first_seen') AS REAL) >= ?)")
+        where.append("(source_kind <> 'hermes' OR CAST(json_extract(NULLIF(hermes_metadata, ''), '$.first_seen') AS REAL) >= ?)")
         params.append(_dt.datetime.combine(start, _dt.time.min, tzinfo=self.timezone).timestamp())
 
     def _fetch_rows(
@@ -2972,31 +3832,49 @@ class DashboardDB:
             where.append("workspace = ?")
             params.append(workspace)
         predicate = (" WHERE " + " AND ".join(where)) if where else ""
-        # WAL permits a separate read connection while the background scanner
-        # is rebuilding a changed rollout.  Keeping dashboard reads off the
-        # writer lock prevents the desktop window from appearing frozen when
-        # a large active session file changes.
-        reader = sqlite3.connect(str(self.db_path), timeout=5.0)
-        try:
-            reader.row_factory = sqlite3.Row
-            reader.create_function("canonical_model", 1, canonical_model)
-            if model:
-                where.append("canonical_model(model) = ?")
-                params.append(canonical_model(model))
-            predicate = (" WHERE " + " AND ".join(where)) if where else ""
-            rows = reader.execute(
-                """SELECT request_id, timestamp, day, hour, provider, model, workspace,
-                          input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
-                          reasoning_output_tokens, total_tokens, source_kind, api_call_count, hermes_metadata,
-                          speed_group_key, speed_output_tokens, speed_duration_ms, speed_exclusion_reason,
-                          cache_read_available, cache_write_available, ttft_ms, pricing_status, rate_snapshot,
-                          cost_before_discount_usd, cost_after_discount_usd, cache_savings_before_discount_usd,
-                          cache_savings_after_discount_usd FROM usage_records"""
-                + predicate + " ORDER BY day, hour, timestamp, request_id",
+        if model:
+            where.append("canonical_model(c.model) = ?")
+            params.append(canonical_model(model))
+        # Qualify column names for the direct table join (skips history_threads join).
+        qualified_where = []
+        for clause in where:
+            if clause.startswith("source_kind"):
+                qualified_where.append("s." + clause)
+            elif clause.startswith("day "):
+                qualified_where.append("s.day >= ? AND s.day <= ?")
+            elif clause.startswith("(source_kind"):
+                qualified_where.append("(s.source_kind <> 'hermes' OR CAST(json_extract(NULLIF(s.hermes_metadata, ''), '$.first_seen') AS REAL) >= ?)")
+            elif clause.startswith("provider "):
+                qualified_where.append("c." + clause)
+            elif clause.startswith("workspace "):
+                qualified_where.append("c." + clause)
+            else:
+                qualified_where.append(clause)
+        predicate = (" WHERE " + " AND ".join(qualified_where)) if qualified_where else ""
+        # WAL permits pooled read connections while the background scanner
+        # is rebuilding a changed rollout.
+        with self._reader() as reader:
+            cur = reader.cursor()
+            cur.row_factory = None
+            rows = cur.execute(
+                """SELECT r.logical_key, s.timestamp, s.day, s.hour,
+                          c.provider, c.model, c.workspace,
+                          s.input_tokens, s.output_tokens, s.cached_input_tokens, s.cache_write_input_tokens,
+                          s.reasoning_output_tokens, s.total_tokens, s.source_kind, s.api_call_count, s.hermes_metadata,
+                          COALESCE(sg.speed_group_key, s.speed_group_key),
+                          s.speed_output_tokens, s.speed_duration_ms, s.speed_exclusion_reason,
+                          s.cache_read_available, s.cache_write_available, s.ttft_ms, s.pricing_status,
+                          COALESCE(p.snapshot_json, s.rate_snapshot),
+                          s.cost_before_discount_usd, s.cost_after_discount_usd, s.cache_savings_before_discount_usd,
+                          s.cache_savings_after_discount_usd
+                   FROM history_requests r
+                   JOIN history_snapshots s ON s.id=r.snapshot_id
+                   JOIN history_contexts c ON c.id=s.context_id
+                   LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                   LEFT JOIN history_speed_groups sg ON sg.id=s.speed_group_id"""
+                + predicate,
                 params,
             ).fetchall()
-        finally:
-            reader.close()
         return rows
 
     @staticmethod
@@ -3013,14 +3891,11 @@ class DashboardDB:
 
     def _thread_relationship_map(self, reader=None) -> Dict[str, Optional[str]]:
         if reader is not None:
-            return {row["thread_key"]: row["parent_thread_key"] for row in
+            return {row[0]: row[1] for row in
                     reader.execute("SELECT thread_key,parent_thread_key FROM thread_relationships")}
-        reader = sqlite3.connect(str(self.db_path), timeout=5.0)
-        try:
-            reader.row_factory = sqlite3.Row
-            return self._thread_relationship_map(reader)
-        finally:
-            reader.close()
+        with self._reader() as conn:
+            return {row[0]: row[1] for row in
+                    conn.execute("SELECT thread_key,parent_thread_key FROM thread_relationships")}
 
     @staticmethod
     def _root_thread_key(thread_key: Optional[str], relations: Mapping[str, Optional[str]]) -> Optional[str]:
@@ -3071,7 +3946,7 @@ class DashboardDB:
             params.append(canonical_model(model))
         if source_identity is not None:
             self._validate_thread_key(source_identity)
-            where.append("json_extract(hermes_metadata, '$.source_identity') = ?")
+            where.append("source_kind = 'hermes' AND json_extract(NULLIF(hermes_metadata, ''), '$.source_identity') = ?")
             params.append(source_identity)
         if thread_key is not None:
             if source_kind == 'hermes':
@@ -3112,18 +3987,17 @@ class DashboardDB:
     def _query_filtered_rows(
         self, *, days=0, provider=None, workspace=None, model=None,
         start_date=None, end_date=None, task_id=None, source_kind=None,
-    ) -> List[sqlite3.Row]:
+        columns: str = "*", as_tuples: bool = False, ordered: bool = True,
+    ) -> List[Any]:
         predicate, params = self._filter_sql(days=days, provider=provider, workspace=workspace,
             model=model, start_date=start_date, end_date=end_date, task_id=task_id, source_kind=source_kind)
-        reader = sqlite3.connect(str(self.db_path), timeout=5.0)
-        try:
-            reader.row_factory = sqlite3.Row
-            reader.create_function("canonical_model", 1, canonical_model)
-            return reader.execute(
-                "SELECT * FROM usage_records" + predicate + " ORDER BY day,hour,timestamp,request_id",
-                params).fetchall()
-        finally:
-            reader.close()
+        sql = f"SELECT {columns} FROM usage_records" + predicate + (" ORDER BY day,hour,timestamp,request_id" if ordered else "")
+        with self._reader() as reader:
+            if as_tuples:
+                cur = reader.cursor()
+                cur.row_factory = None
+                return cur.execute(sql, params).fetchall()
+            return reader.execute(sql, params).fetchall()
 
     def _provider_label(self, row):
         if row['source_kind'] == 'hermes' and row['provider'] == 'custom':
@@ -3139,13 +4013,23 @@ class DashboardDB:
         rate_value = (row["effective_rate_snapshot"] if "effective_rate_snapshot" in row.keys()
                       else row["rate_snapshot"])
         rate_snapshot = self._json_object(rate_value)
-        breakdown = self._json_object(row["cost_breakdown_before_discount"])
+        raw_breakdown = row["cost_breakdown_before_discount"]
+        breakdown = self._json_object(raw_breakdown)
+        if not breakdown and rate_snapshot:
+            breakdown = compute_cost_breakdown(
+                rate_snapshot,
+                int(row["input_tokens"] or 0),
+                int(row["cached_input_tokens"] or 0),
+                int(row["cache_write_input_tokens"] or 0),
+                int(row["output_tokens"] or 0),
+                aggregate=row["source_kind"] == "hermes",
+            )
         return {
             "request_id": str(row["request_id"]),
             "source_kind": row['source_kind'], "api_call_count": _request_weight(row),
             "record_kind": 'aggregate' if row['source_kind'] == 'hermes' else 'request',
             "date_attribution": 'undated_interval' if self._hermes_undated(row) else 'day',
-            **(self._json_object(row['hermes_metadata']) if row['source_kind'] == 'hermes' else {}),
+            **(_unpack_hermes_meta(row['hermes_metadata']) if row['source_kind'] == 'hermes' else {}),
             "timestamp": str(row["timestamp"]),
             "provider": str(row["provider"]),
             "provider_label": self._provider_label(row),
@@ -3216,18 +4100,85 @@ class DashboardDB:
             "token_desc": "total_tokens DESC, timestamp DESC, request_id DESC",
             "cost_desc": "(cost_%s_discount_usd IS NULL) ASC, cost_%s_discount_usd DESC, timestamp DESC, request_id DESC" % (cost_mode, cost_mode),
         }[sort]
-        reader = sqlite3.connect(str(self.db_path), timeout=5.0)
-        try:
-            reader.row_factory = sqlite3.Row
-            reader.create_function("canonical_model", 1, canonical_model)
+        with self._reader() as reader:
             reader.execute("BEGIN")
-            totals = reader.execute("SELECT COUNT(*),COALESCE(SUM(api_call_count),0) FROM usage_records" + predicate, params).fetchone()
-            total, request_count = int(totals[0]), int(totals[1])
-            selected = reader.execute("SELECT * FROM usage_records" + predicate +
-                " ORDER BY " + order + " LIMIT ? OFFSET ?", [*params, page_size, offset]).fetchall()
-            relations = self._thread_relationship_map(reader)
-        finally:
-            reader.close()
+            try:
+                if thread_key is None and task_id is None:
+                    # Fast path: filter, count, and top-N sort directly on base tables,
+                    # then enrich only the selected page rows with lookup joins.
+                    base_where = []
+                    base_params: List[Any] = []
+                    if source_kind in ('codex', 'hermes'):
+                        base_where.append("s.source_kind = ?")
+                        base_params.append(source_kind)
+                    if start_date is not None or end_date is not None:
+                        start_d, end_d = self._parse_local_date(start_date), self._parse_local_date(end_date)
+                        base_where.append("s.day >= ? AND s.day <= ?")
+                        base_params.extend((start_d.isoformat(), end_d.isoformat()))
+                        base_where.append("(s.source_kind <> 'hermes' OR CAST(json_extract(NULLIF(s.hermes_metadata, ''), '$.first_seen') AS REAL) >= ?)")
+                        base_params.append(_dt.datetime.combine(start_d, _dt.time.min, tzinfo=self.timezone).timestamp())
+                    elif days is not None and int(days) > 0:
+                        today_d = self._local_now().date()
+                        cutoff_d = today_d - _dt.timedelta(days=int(days) - 1)
+                        base_where.append("s.day >= ? AND s.day <= ?")
+                        base_params.extend((cutoff_d.isoformat(), today_d.isoformat()))
+                        base_where.append("(s.source_kind <> 'hermes' OR CAST(json_extract(NULLIF(s.hermes_metadata, ''), '$.first_seen') AS REAL) >= ?)")
+                        base_params.append(_dt.datetime.combine(cutoff_d, _dt.time.min, tzinfo=self.timezone).timestamp())
+                    need_ctx = False
+                    provs = self.catalog.resolve(provider)
+                    if provs:
+                        need_ctx = True
+                        base_where.append("c.provider IN (%s)" % ",".join("?" for _ in provs))
+                        base_params.extend(provs)
+                    if workspace:
+                        need_ctx = True
+                        base_where.append("c.workspace = ?")
+                        base_params.append(workspace)
+                    if model:
+                        need_ctx = True
+                        base_where.append("canonical_model(c.model) = ?")
+                        base_params.append(canonical_model(model))
+                    if source_identity is not None:
+                        base_where.append("s.source_kind = 'hermes' AND json_extract(NULLIF(s.hermes_metadata, ''), '$.source_identity') = ?")
+                        base_params.append(source_identity)
+                    ctx_join = " JOIN history_contexts c ON c.id=s.context_id" if need_ctx else ""
+                    base_pred = (" WHERE " + " AND ".join(base_where)) if base_where else ""
+                    totals = reader.execute(
+                        "SELECT COUNT(*),COALESCE(SUM(s.api_call_count),0) FROM history_requests r "
+                        "JOIN history_snapshots s ON s.id=r.snapshot_id" + ctx_join + base_pred,
+                        base_params,
+                    ).fetchone()
+                    total, request_count = int(totals[0]), int(totals[1])
+                    fast_order = {
+                        "time_desc": "s.timestamp DESC, r.logical_key DESC",
+                        "token_desc": "s.total_tokens DESC, s.timestamp DESC, r.logical_key DESC",
+                        "cost_desc": "(s.cost_%s_discount_usd IS NULL) ASC, s.cost_%s_discount_usd DESC, s.timestamp DESC, r.logical_key DESC" % (cost_mode, cost_mode),
+                    }[sort]
+                    selected = reader.execute(
+                        """WITH page_rows AS (
+                            SELECT r.logical_key, r.snapshot_id
+                            FROM history_requests r
+                            JOIN history_snapshots s ON s.id=r.snapshot_id""" + ctx_join + base_pred +
+                        " ORDER BY " + fast_order + """ LIMIT ? OFFSET ?
+                        )
+                        SELECT lower(hex(pr.logical_key)) AS request_id, """ + _SNAPSHOT_ENRICHED_COLUMNS + """
+                        FROM page_rows pr
+                        JOIN history_snapshots s ON s.id=pr.snapshot_id
+                        JOIN history_contexts c ON c.id=s.context_id
+                        LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                        LEFT JOIN history_threads ht ON ht.id=s.thread_ref_id
+                        LEFT JOIN history_speed_groups sg ON sg.id=s.speed_group_id""",
+                        [*base_params, page_size, offset],
+                    ).fetchall()
+                else:
+                    totals = reader.execute("SELECT COUNT(*),COALESCE(SUM(api_call_count),0) FROM usage_records" + predicate, params).fetchone()
+                    total, request_count = int(totals[0]), int(totals[1])
+                    selected = reader.execute("SELECT * FROM usage_records" + predicate +
+                        " ORDER BY " + order + " LIMIT ? OFFSET ?", [*params, page_size, offset]).fetchall()
+                relations = self._thread_relationship_map(reader)
+            finally:
+                if reader.in_transaction:
+                    reader.rollback()
         self.catalog.reload()
         return {
             "data": [self._request_dict(row, relations) for row in selected],
@@ -3244,20 +4195,24 @@ class DashboardDB:
             key = bytes.fromhex(request_id)
         except ValueError:
             return None
-        reader = sqlite3.connect(str(self.db_path), timeout=5.0)
-        try:
-            reader.row_factory = sqlite3.Row
+        with self._reader() as reader:
             reader.execute("BEGIN")
-            row = reader.execute("""SELECT lower(hex(r.logical_key)) AS request_id,
-                s.*, COALESCE(p.snapshot_json,s.rate_snapshot) AS effective_rate_snapshot,
-                c.provider,c.model,c.workspace FROM history_requests r
-                JOIN history_snapshots s ON s.id=r.snapshot_id
-                JOIN history_contexts c ON c.id=s.context_id
-                LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
-                WHERE r.logical_key=?""", (key,)).fetchone()
-            relations = self._thread_relationship_map(reader) if row else {}
-        finally:
-            reader.close()
+            try:
+                row = reader.execute(
+                    """SELECT lower(hex(r.logical_key)) AS request_id, """ + _SNAPSHOT_ENRICHED_COLUMNS + """
+                    FROM history_requests r
+                    JOIN history_snapshots s ON s.id=r.snapshot_id
+                    JOIN history_contexts c ON c.id=s.context_id
+                    LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                    LEFT JOIN history_threads ht ON ht.id=s.thread_ref_id
+                    LEFT JOIN history_speed_groups sg ON sg.id=s.speed_group_id
+                    WHERE r.logical_key=?""",
+                    (key,),
+                ).fetchone()
+                relations = self._thread_relationship_map(reader) if row else {}
+            finally:
+                if reader.in_transaction:
+                    reader.rollback()
         if not row:
             return None
         self.catalog.reload()
@@ -3266,34 +4221,64 @@ class DashboardDB:
     def tasks(
         self, *, days=30, provider=None, workspace=None, model=None, start_date=None, end_date=None, source_kind=None,
     ) -> Dict[str, Any]:
+        cols = (
+            "record_key, source_kind, api_call_count, hermes_metadata, workspace, model, "
+            "input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens, "
+            "reasoning_output_tokens, total_tokens, speed_group_key, speed_output_tokens, speed_duration_ms, "
+            "speed_exclusion_reason, cache_read_available, cache_write_available, ttft_ms, "
+            "thread_key, parent_thread_key, task_id, agent_role, pricing_status, "
+            "cost_before_discount_usd, cost_after_discount_usd, "
+            "cache_savings_before_discount_usd, cache_savings_after_discount_usd"
+        )
         rows = self._query_filtered_rows(days=days, provider=provider, workspace=workspace,
-                                         model=model, start_date=start_date, end_date=end_date, source_kind=source_kind)
+                                         model=model, start_date=start_date, end_date=end_date,
+                                         source_kind=source_kind, columns=cols, as_tuples=True, ordered=False)
         self.catalog.reload()
         relations = self._thread_relationship_map()
-        grouped: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            thread_key = row["thread_key"]
-            task_id = ((row['task_id'] or '主对话') if row['source_kind'] == 'hermes'
-                   else self._root_thread_key(thread_key, relations) or row['task_id'])
+        root_cache: Dict[str, Optional[str]] = {}
+        grouped: Dict[Any, Dict[str, Any]] = {}
+        acc = self._accumulate_values
+        for (req_key, sk, weight, h_meta, ws, mdl,
+             in_tok, out_tok, cached_tok, write_tok, reason_tok, tot_tok,
+             speed_key, speed_out, speed_dur, excl, cache_r, cache_w, ttft_val,
+             thread_key, parent_key, raw_task_id, agent_role, p_status,
+             cost_b, cost_a, save_b, save_a) in rows:
+            if sk == 'hermes':
+                task_id = raw_task_id or '主对话'
+            else:
+                if thread_key in root_cache:
+                    root = root_cache[thread_key]
+                else:
+                    root = self._root_thread_key(thread_key, relations)
+                    root_cache[thread_key] = root
+                task_id = root or raw_task_id
             if not task_id:
                 continue
-            task = grouped.setdefault((row['source_kind'], str(task_id)), {
-                'source_kind': row['source_kind'], 'relationship_available': row['source_kind'] == 'codex',
-                "task_id": str(task_id), "workspace": str(row["workspace"]),
-                "summary": self._empty_metrics(), "agents": {},
-            })
-            quote = self._stored_quote(row)
-            self._add_metrics(task["summary"], row, quote)
-            role = str(row["agent_role"] or ("subagent" if row["parent_thread_key"] else "main"))
-            agent_key = (self._json_object(row["hermes_metadata"]).get("source_identity"), str(thread_key or "unknown"), str(row["model"]))
-            agent = task["agents"].setdefault(agent_key, {
-                "thread_key": thread_key, "parent_thread_key": row["parent_thread_key"],
-                "agent_role": role, "model": str(row["model"]),
-                "summary": self._empty_metrics(),
-            })
-            self._add_metrics(agent["summary"], row, quote)
+            task_key = (sk, str(task_id))
+            task = grouped.get(task_key)
+            if task is None:
+                task = grouped[task_key] = {
+                    'source_kind': sk, 'relationship_available': sk == 'codex',
+                    "task_id": str(task_id), "workspace": str(ws),
+                    "summary": self._empty_metrics(), "agents": {},
+                }
+            is_priced = (p_status or "unpriced") in ("priced", "free")
+            role = str(agent_role or ("subagent" if parent_key else "main"))
+            src_ident = self._json_object(h_meta).get("source_identity") if sk == 'hermes' else None
+            agent_key = (src_ident, str(thread_key or "unknown"), str(mdl))
+            agent = task["agents"].get(agent_key)
+            if agent is None:
+                agent = task["agents"][agent_key] = {
+                    "thread_key": thread_key, "parent_thread_key": parent_key,
+                    "agent_role": role, "model": str(mdl),
+                    "summary": self._empty_metrics(),
+                }
+            acc((task["summary"], agent["summary"]), req_key, sk, weight,
+                in_tok or 0, out_tok or 0, cached_tok or 0, write_tok or 0, reason_tok or 0, tot_tok or 0,
+                speed_key, speed_out or 0, speed_dur or 0.0, excl, bool(cache_r), bool(cache_w), ttft_val,
+                is_priced, cost_b or 0.0, cost_a or 0.0, save_b or 0.0, save_a or 0.0)
             if role == "main":
-                task["workspace"] = str(row["workspace"])
+                task["workspace"] = str(ws)
         output = []
         for task in grouped.values():
             agents = sorted(task["agents"].values(), key=lambda item: (
@@ -3310,49 +4295,63 @@ class DashboardDB:
         self, *, days=30, provider=None, workspace=None, model=None,
         start_date=None, end_date=None, source_kind=None,
     ) -> Dict[str, Any]:
+        cols = (
+            "source_kind, api_call_count, hermes_metadata, thread_key, workspace, model, timestamp, "
+            "input_tokens, output_tokens, total_tokens, agent_role, pricing_status, "
+            "cost_before_discount_usd, cost_after_discount_usd"
+        )
         rows = self._query_filtered_rows(days=days, provider=provider, workspace=workspace,
-                                         model=model, start_date=start_date, end_date=end_date, source_kind=source_kind)
+                                         model=model, start_date=start_date, end_date=end_date,
+                                         source_kind=source_kind, columns=cols, as_tuples=True, ordered=False)
         self.catalog.reload()
-        grouped: Dict[str, Dict[str, Any]] = {}
+        grouped: Dict[Any, Dict[str, Any]] = {}
         omitted_request_count = 0
-        for row in rows:
-            thread_key = row["thread_key"]
+        for (sk, weight, h_meta, thread_key, ws, mdl, ts,
+             in_tok, out_tok, tot_tok, agent_role, p_status, cost_b, cost_a) in rows:
             if not thread_key:
-                omitted_request_count += _request_weight(row)
+                omitted_request_count += weight
                 continue
-            timestamp = str(row["timestamp"])
-            metadata = self._json_object(row['hermes_metadata']) if row['source_kind'] == 'hermes' else {}
-            first_seen = _as_float(metadata.get('first_seen'))
-            start_timestamp = (_dt.datetime.fromtimestamp(first_seen, _dt.timezone.utc).isoformat()
-                               if first_seen is not None else timestamp)
-            session_key = (row['source_kind'], metadata.get('source_identity'), str(thread_key))
-            session = grouped.setdefault(session_key, {
-                'source_kind': row['source_kind'],
-                **metadata,
-                "thread_key": str(thread_key), "workspace": str(row["workspace"]),
-                "models": set(), "request_count": 0, "input_tokens": 0,
-                "output_tokens": 0, "total_tokens": 0,
-                "cost_before_discount_usd": 0.0, "cost_after_discount_usd": 0.0,
-                "unpriced_request_count": 0, "first_seen": start_timestamp,
-                "last_seen": timestamp, "agent_role": str(row["agent_role"] or "unknown"),
-            })
-            session["models"].add(str(row["model"]))
-            session["request_count"] += _request_weight(row)
-            session["input_tokens"] += int(row["input_tokens"] or 0)
-            session["output_tokens"] += int(row["output_tokens"] or 0)
-            session["total_tokens"] += int(row["total_tokens"] or 0)
+            timestamp = str(ts)
+            if sk == 'hermes':
+                metadata = _unpack_hermes_meta(h_meta)
+                first_seen = _as_float(metadata.get('first_seen'))
+                start_timestamp = (_dt.datetime.fromtimestamp(first_seen, _dt.timezone.utc).isoformat()
+                                   if first_seen is not None else timestamp)
+                src_ident = metadata.get('source_identity')
+            else:
+                metadata = None
+                start_timestamp = timestamp
+                src_ident = None
+            session_key = (sk, src_ident, str(thread_key))
+            session = grouped.get(session_key)
+            if session is None:
+                session = {
+                    'source_kind': sk,
+                    **(metadata if metadata else {}),
+                    "thread_key": str(thread_key), "workspace": str(ws),
+                    "models": set(), "request_count": 0, "input_tokens": 0,
+                    "output_tokens": 0, "total_tokens": 0,
+                    "cost_before_discount_usd": 0.0, "cost_after_discount_usd": 0.0,
+                    "unpriced_request_count": 0, "first_seen": start_timestamp,
+                    "last_seen": timestamp, "agent_role": str(agent_role or "unknown"),
+                }
+                grouped[session_key] = session
+            session["models"].add(str(mdl))
+            session["request_count"] += weight
+            session["input_tokens"] += in_tok or 0
+            session["output_tokens"] += out_tok or 0
+            session["total_tokens"] += tot_tok or 0
             if start_timestamp < session["first_seen"]:
                 session["first_seen"] = start_timestamp
             if timestamp >= session["last_seen"]:
                 session["last_seen"] = timestamp
-                session["workspace"] = str(row["workspace"])
-                session["agent_role"] = str(row["agent_role"] or "unknown")
-            quote = self._stored_quote(row)
-            if quote["is_priced"]:
-                session["cost_before_discount_usd"] += float(quote["cost_before_discount_usd"] or 0)
-                session["cost_after_discount_usd"] += float(quote["cost_after_discount_usd"] or 0)
+                session["workspace"] = str(ws)
+                session["agent_role"] = str(agent_role or "unknown")
+            if (p_status or "unpriced") in ("priced", "free"):
+                session["cost_before_discount_usd"] += cost_b or 0.0
+                session["cost_after_discount_usd"] += cost_a or 0.0
             else:
-                session["unpriced_request_count"] += _request_weight(row)
+                session["unpriced_request_count"] += weight
 
         data = []
         for session in grouped.values():
@@ -3418,16 +4417,34 @@ class DashboardDB:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _reprice_data_hash(rows: Sequence[Mapping[str, Any]]) -> str:
-        data = []
-        for row in sorted(rows, key=lambda item: str(item["request_id"])):
-            data.append([
-                row["request_id"], row["timestamp"], row["provider"], row["model"], row["workspace"],
-                row['source_kind'], row['api_call_count'], row['hermes_metadata'],
-                *(int(row[name] or 0) for name in DashboardDB._token_columns()),
-                row["rate_snapshot"], row["cost_before_discount_usd"],
-                row["cost_after_discount_usd"],
-            ])
+    def _reprice_data_hash(rows: Sequence[Any]) -> str:
+        if rows and type(rows[0]) is tuple:
+            # Tuple layout matches reprice_preview cols:
+            # (request_id, timestamp, provider, model, workspace, source_kind, api_call_count,
+            #  hermes_metadata, input, output, cached, cache_write, reasoning, total,
+            #  pricing_status, rate_snapshot, cost_before, cost_after)
+            data = [
+                [
+                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+                    int(r[8] or 0), int(r[9] or 0), int(r[10] or 0),
+                    int(r[11] or 0), int(r[12] or 0), int(r[13] or 0),
+                    r[15], r[16], r[17],
+                ]
+                for r in sorted(rows, key=lambda item: item[0])
+            ]
+        else:
+            data = [
+                [
+                    row["request_id"], row["timestamp"], row["provider"], row["model"], row["workspace"],
+                    row['source_kind'], row['api_call_count'], row['hermes_metadata'],
+                    int(row["input_tokens"] or 0), int(row["output_tokens"] or 0),
+                    int(row["cached_input_tokens"] or 0), int(row["cache_write_input_tokens"] or 0),
+                    int(row["reasoning_output_tokens"] or 0), int(row["total_tokens"] or 0),
+                    row["rate_snapshot"], row["cost_before_discount_usd"],
+                    row["cost_after_discount_usd"],
+                ]
+                for row in sorted(rows, key=lambda item: str(item["request_id"]))
+            ]
         return hashlib.sha256(json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                               .encode("utf-8")).hexdigest()
 
@@ -3455,15 +4472,38 @@ class DashboardDB:
         # data hashing, and preview persistence. A concurrent scan or price edit
         # must invalidate this preview rather than mix two generations.
         with self._query_lock, self._lock:
-            rows = self._query_filtered_rows(**filters)
-            new_quotes = [self._quote_for_usage(
-                row["model"], row["provider"], row["timestamp"], row["input_tokens"],
-                row["cached_input_tokens"], row["cache_write_input_tokens"], row["output_tokens"],
-                aggregate=row["source_kind"] == "hermes", hermes_metadata=self._json_object(row["hermes_metadata"]))
-                for row in rows]
-            old_quotes = [self._stored_quote(row) for row in rows]
-            old_before, old_after, _old_unpriced = self._quote_totals(rows, old_quotes)
-            new_before, new_after, unpriced = self._quote_totals(rows, new_quotes)
+            cols = (
+                "request_id, timestamp, provider, model, workspace, source_kind, api_call_count, "
+                "hermes_metadata, input_tokens, output_tokens, cached_input_tokens, "
+                "cache_write_input_tokens, reasoning_output_tokens, total_tokens, "
+                "pricing_status, rate_snapshot, cost_before_discount_usd, cost_after_discount_usd"
+            )
+            rows = self._query_filtered_rows(**filters, columns=cols, as_tuples=True, ordered=False)
+            old_before_sum = 0.0
+            old_after_sum = 0.0
+            new_before_sum = 0.0
+            new_after_sum = 0.0
+            unpriced = 0
+            total_req_weight = 0
+            quote_fn = self._quote_for_usage
+            for r in rows:
+                weight = int(r[6])
+                total_req_weight += weight
+                is_hermes = r[5] == "hermes"
+                if (r[14] or "unpriced") in ("priced", "free"):
+                    old_before_sum += r[16] or 0.0
+                    old_after_sum += r[17] or 0.0
+                quote = quote_fn(
+                    r[3], r[2], r[1], r[8], r[10], r[11], r[9],
+                    aggregate=is_hermes,
+                    hermes_metadata=_unpack_hermes_meta(r[7]) if is_hermes else None)
+                if quote["pricing_status"] == "unpriced":
+                    unpriced += weight
+                else:
+                    new_before_sum += float(quote["cost_before_discount_usd"] or 0.0)
+                    new_after_sum += float(quote["cost_after_discount_usd"] or 0.0)
+            old_before, old_after = round(old_before_sum, 8), round(old_after_sum, 8)
+            new_before, new_after = round(new_before_sum, 8), round(new_after_sum, 8)
             token = uuid.uuid4().hex
             now = _dt.datetime.now(_dt.timezone.utc)
             expires = now + _dt.timedelta(minutes=15)
@@ -3477,7 +4517,7 @@ class DashboardDB:
                 rules_hash, data_hash, len(rows), now.isoformat(), expires.isoformat()))
             self._connection.commit()
         return {
-            "request_count": sum(_request_weight(row) for row in rows),
+            "request_count": total_req_weight,
             "record_count": len(rows),
             "cost_before_discount_usd": new_before,
             "cost_after_discount_usd": new_after,
@@ -3542,10 +4582,17 @@ class DashboardDB:
                 self._connection.execute("BEGIN IMMEDIATE")
                 for row in rows:
                     key = bytes.fromhex(str(row["request_id"]))
-                    stored = self._connection.execute("""SELECT r.snapshot_id,r.retained_snapshot_id,s.*,
-                        c.provider,c.model,c.workspace FROM history_requests r
+                    stored = self._connection.execute(
+                        """SELECT r.snapshot_id, r.retained_snapshot_id, """ + _SNAPSHOT_ENRICHED_COLUMNS + """
+                        FROM history_requests r
                         JOIN history_snapshots s ON s.id=r.snapshot_id
-                        JOIN history_contexts c ON c.id=s.context_id WHERE r.logical_key=?""", (key,)).fetchone()
+                        JOIN history_contexts c ON c.id=s.context_id
+                        LEFT JOIN pricing_snapshots p ON p.id=s.rate_snapshot_id
+                        LEFT JOIN history_threads ht ON ht.id=s.thread_ref_id
+                        LEFT JOIN history_speed_groups sg ON sg.id=s.speed_group_id
+                        WHERE r.logical_key=?""",
+                        (key,),
+                    ).fetchone()
                     if not stored:
                         raise ValueError("usage data changed after preview")
                     new_snapshot = self._store_snapshot(key, dict(stored), force_reprice=True)
@@ -3561,6 +4608,7 @@ class DashboardDB:
                 self._connection.commit()
             except Exception:
                 self._connection.rollback()
+                self._clear_write_caches()
                 raise
             self._data_version += 1
             self._dashboard_cache.clear()
@@ -3608,73 +4656,124 @@ class DashboardDB:
         DashboardDB._accumulate_metrics((target,), row, quote)
 
     @staticmethod
-    def _accumulate_metrics(targets, row, quote):
-        # Compute request contributions once. Sample deduplication is group-specific.
-        weight = _request_weight(row)
-        codex = row["source_kind"] == "codex"
-        speed_key = row["speed_group_key"]
-        sample = str(speed_key or row["request_id"])
-        candidate = sample if codex else ""
-        duration = float(row["speed_duration_ms"] or 0)
-        exclusion = row["speed_exclusion_reason"]
-        ttft = _as_float(row["ttft_ms"])
-        fresh = _fresh_input_tokens(row["input_tokens"], row["cached_input_tokens"],
-                                    row["cache_write_input_tokens"], _input_includes_cache(row))
-        read = bool(row["cache_read_available"])
-        cache_input = _cache_input_tokens(row) if read else 0
-        priced = quote["is_priced"]
+    def _accumulate_values(
+        targets, req_key, sk, weight,
+        in_tok, out_tok, cached_tok, write_tok, reason_tok, tot_tok,
+        speed_key, speed_out, duration, exclusion, read, write_avail, raw_ttft,
+        priced, cost_b, cost_a, save_b, save_a,
+    ):
+        codex = sk == "codex"
+        sample = speed_key if speed_key else req_key
+        candidate = sample if codex else None
+        excl_str = str(exclusion) if (exclusion and exclusion != "outside_sample_day" and candidate is not None) else ""
+        if type(raw_ttft) is float and math.isfinite(raw_ttft) and raw_ttft > 0:
+            ttft = raw_ttft
+            has_ttft = sample is not None and sample != ""
+        elif raw_ttft is not None:
+            ttft = _as_float(raw_ttft)
+            has_ttft = bool(ttft and ttft > 0 and sample)
+        else:
+            ttft = None
+            has_ttft = False
+        if sk != "hermes":
+            c_min = cached_tok if cached_tok < in_tok else in_tok
+            if c_min < 0:
+                c_min = 0
+            rem = in_tok - c_min
+            w_min = write_tok if write_tok < rem else rem
+            if w_min < 0:
+                w_min = 0
+            fresh = rem - w_min if rem > w_min else 0
+            cache_input = in_tok
+        else:
+            fresh = in_tok if in_tok > 0 else 0
+            cache_input = in_tok + cached_tok + write_tok
+        has_speed = bool(speed_key and duration > 0)
         for target in targets:
-            for key in ("input_tokens", "output_tokens", "cached_input_tokens",
-                        "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens"):
-                target[key] += row[key] or 0
-            target["request_metric_count"] += codex
+            target["input_tokens"] += in_tok
+            target["output_tokens"] += out_tok
+            target["cached_input_tokens"] += cached_tok
+            target["cache_write_input_tokens"] += write_tok
+            target["reasoning_output_tokens"] += reason_tok
+            target["total_tokens"] += tot_tok
+            if codex:
+                target["request_metric_count"] += 1
             target["request_count"] += weight
-            if candidate:
+            if candidate is not None:
                 target["_speed_candidate_keys"].add(candidate)
-            if speed_key and duration > 0 and speed_key not in target["_speed_keys"]:
-                target["_speed_keys"].add(speed_key)
-                target["speed_sample_count"] += 1
-                target["speed_output_tokens"] += int(row["speed_output_tokens"] or 0)
-                target["speed_duration_ms"] += duration
-            if (exclusion and exclusion != "outside_sample_day" and candidate
-                    and candidate not in target["_speed_exclusion_keys"]):
-                target["_speed_exclusion_keys"].add(candidate)
-                counts = target["_speed_exclusions"]
-                counts[str(exclusion)] = counts.get(str(exclusion), 0) + 1
-            if ttft and ttft > 0 and sample and sample not in target["_ttft_keys"]:
-                target["_ttft_keys"].add(sample)
-                target["_ttft_values"].append(ttft)
-                target["ttft_sample_count"] += 1
+            if has_speed:
+                sk_set = target["_speed_keys"]
+                if speed_key not in sk_set:
+                    sk_set.add(speed_key)
+                    target["speed_sample_count"] += 1
+                    target["speed_output_tokens"] += speed_out
+                    target["speed_duration_ms"] += duration
+            if excl_str:
+                ex_set = target["_speed_exclusion_keys"]
+                if candidate not in ex_set:
+                    ex_set.add(candidate)
+                    counts = target["_speed_exclusions"]
+                    counts[excl_str] = counts.get(excl_str, 0) + 1
+            if has_ttft:
+                ttft_set = target["_ttft_keys"]
+                if sample not in ttft_set:
+                    ttft_set.add(sample)
+                    target["_ttft_values"].append(ttft)
+                    target["ttft_sample_count"] += 1
             target["fresh_input_tokens"] += fresh
             if read:
                 target["cache_read_available_count"] += weight
                 target["cache_read_input_tokens"] += cache_input
-                target["_cache_read_cached_tokens"] += row["cached_input_tokens"] or 0
-            if row["cache_write_available"]:
+                target["_cache_read_cached_tokens"] += cached_tok
+            if write_avail:
                 target["cache_write_available_count"] += weight
             if priced:
-                target["cost_before_discount_usd"] += quote["cost_before_discount_usd"] or 0
-                target["cost_after_discount_usd"] += quote["cost_after_discount_usd"] or 0
-                target["estimated_cost_usd"] += quote["cost_after_discount_usd"] or 0
-                target["cache_savings_before_discount_usd"] += quote["cache_savings_before_discount_usd"] or 0
-                target["cache_savings_after_discount_usd"] += quote["cache_savings_after_discount_usd"] or 0
-                target["priced_tokens"] += row["total_tokens"] or 0
+                target["cost_before_discount_usd"] += cost_b
+                target["cost_after_discount_usd"] += cost_a
+                target["estimated_cost_usd"] += cost_a
+                target["cache_savings_before_discount_usd"] += save_b
+                target["cache_savings_after_discount_usd"] += save_a
+                target["priced_tokens"] += tot_tok
                 target["priced_request_count"] += weight
             else:
-                target["unpriced_tokens"] += row["total_tokens"] or 0
+                target["unpriced_tokens"] += tot_tok
                 target["unpriced_request_count"] += weight
+
+    @staticmethod
+    def _accumulate_metrics(targets, row, quote):
+        # Compute request contributions once. Sample deduplication is group-specific.
+        priced = quote["is_priced"]
+        DashboardDB._accumulate_values(
+            targets,
+            row["request_id"], row["source_kind"],
+            int(row["api_call_count"]) if "api_call_count" in row.keys() else 1,
+            row["input_tokens"] or 0, row["output_tokens"] or 0,
+            row["cached_input_tokens"] or 0, row["cache_write_input_tokens"] or 0,
+            row["reasoning_output_tokens"] or 0, row["total_tokens"] or 0,
+            row["speed_group_key"], int(row["speed_output_tokens"] or 0),
+            float(row["speed_duration_ms"] or 0), row["speed_exclusion_reason"],
+            bool(row["cache_read_available"]), bool(row["cache_write_available"]),
+            row["ttft_ms"], priced,
+            (quote["cost_before_discount_usd"] or 0.0) if priced else 0.0,
+            (quote["cost_after_discount_usd"] or 0.0) if priced else 0.0,
+            (quote["cache_savings_before_discount_usd"] or 0.0) if priced else 0.0,
+            (quote["cache_savings_after_discount_usd"] or 0.0) if priced else 0.0,
+        )
 
     def _stored_quote(self, row: Mapping[str, Any], *, dashboard_rates=None) -> Dict[str, Any]:
         status = str(row["pricing_status"] or "unpriced")
-        before = _as_float(row["cost_before_discount_usd"])
-        after = _as_float(row["cost_after_discount_usd"])
+        raw_b = row["cost_before_discount_usd"]
+        raw_a = row["cost_after_discount_usd"]
+        before = raw_b if (type(raw_b) is float and math.isfinite(raw_b) and raw_b >= 0) else _as_float(raw_b)
+        after = raw_a if (type(raw_a) is float and math.isfinite(raw_a) and raw_a >= 0) else _as_float(raw_a)
         raw = row["rate_snapshot"]
         if dashboard_rates is None:
             rate_snapshot = self._json_object(raw)
         else:
-            if raw not in dashboard_rates:
-                dashboard_rates[raw] = self._json_object(raw)
-            rate_snapshot = dashboard_rates[raw]
+            rate_snapshot = dashboard_rates.get(raw)
+            if rate_snapshot is None:
+                rate_snapshot = self._json_object(raw)
+                dashboard_rates[raw] = rate_snapshot
         is_priced = status in ("priced", "free")
         if is_priced and (before is None or after is None):
             result = self._quote_for_usage(
@@ -3684,24 +4783,36 @@ class DashboardDB:
             before = result["cost_before_discount_usd"]
             after = result["cost_after_discount_usd"]
             status = result["pricing_status"]
-        return {
+        raw_sb = row["cache_savings_before_discount_usd"]
+        raw_sa = row["cache_savings_after_discount_usd"]
+        out = {
             "is_priced": is_priced,
             "pricing_status": status,
             "cost_before_discount_usd": before,
             "cost_after_discount_usd": after,
             "estimated_cost_usd": after,
-            **({"cost_multiplier": (_as_float(row["cost_multiplier"])
-                                    if row["cost_multiplier"] is not None else 1.0),
-                "cost_breakdown_before_discount": self._json_object(row["cost_breakdown_before_discount"])}
-               if dashboard_rates is None else {}),
             "rate_snapshot": rate_snapshot,
-            "cache_savings_before_discount_usd": _as_float(row["cache_savings_before_discount_usd"]),
-            "cache_savings_after_discount_usd": _as_float(row["cache_savings_after_discount_usd"]),
+            "cache_savings_before_discount_usd": raw_sb if (type(raw_sb) is float and math.isfinite(raw_sb) and raw_sb >= 0) else _as_float(raw_sb),
+            "cache_savings_after_discount_usd": raw_sa if (type(raw_sa) is float and math.isfinite(raw_sa) and raw_sa >= 0) else _as_float(raw_sa),
             "pricing_model": rate_snapshot.get("model"),
             "rate_band": rate_snapshot.get("rate_band"),
             "source_url": rate_snapshot.get("source"),
             "note": rate_snapshot.get("note"),
         }
+        if dashboard_rates is None:
+            out["cost_multiplier"] = _as_float(row["cost_multiplier"]) if row["cost_multiplier"] is not None else 1.0
+            bd = self._json_object(row["cost_breakdown_before_discount"])
+            if not bd and rate_snapshot:
+                bd = compute_cost_breakdown(
+                    rate_snapshot,
+                    int(row["input_tokens"] or 0),
+                    int(row["cached_input_tokens"] or 0),
+                    int(row["cache_write_input_tokens"] or 0),
+                    int(row["output_tokens"] or 0),
+                    aggregate=row["source_kind"] == "hermes",
+                )
+            out["cost_breakdown_before_discount"] = bd
+        return out
 
     @staticmethod
     def _metrics_aliases(metrics: Mapping[str, Any]) -> Dict[str, Any]:
@@ -3810,83 +4921,197 @@ class DashboardDB:
         available = self._fetch_rows(days, None, None, start_date=start_date, end_date=end_date, source_kind=source_kind)
         selected_model = model
         providers = self.catalog.resolve(provider)
+        providers_set = set(providers) if providers else None
         # Relay and provider routers report the same model under different
         # names (for example "deepseek/deepseek-flash" next to
         # "deepseek-flash"). Aggregating on the canonical name keeps them in
         # one row instead of splitting the same model across several.
         model_filter = canonical_model(model) if model else None
-        rows = [row for row in available
-                if (not providers or row["provider"] in providers)
-                and (not workspace or row["workspace"] == workspace)
-                and (not model_filter or canonical_model(row["model"]) == model_filter)]
-        available_providers = {row['provider']: self._provider_label(row) for row in available}
-        available_workspaces = sorted({row['workspace'] for row in available})
+        is_tuples = bool(available) and type(available[0]) is tuple
+        label_fn = self.catalog.label
+        available_providers: Dict[str, str] = {}
+        available_workspaces_set: set[str] = set()
+        available_models_set: set[str] = set()
+        if is_tuples:
+            rows = []
+            for row in available:
+                prov = row[4]
+                mdl = row[5]
+                ws = row[6]
+                sk = row[13]
+                if prov not in available_providers:
+                    available_providers[prov] = 'Hermes 自定义供应商' if (sk == 'hermes' and prov == 'custom') else label_fn(prov)
+                available_workspaces_set.add(ws)
+                c_mdl = canonical_model(mdl)
+                available_models_set.add(c_mdl)
+                if ((providers_set is None or prov in providers_set)
+                        and (not workspace or ws == workspace)
+                        and (not model_filter or c_mdl == model_filter)):
+                    rows.append(row)
+        else:
+            rows = [row for row in available
+                    if (not providers_set or row["provider"] in providers_set)
+                    and (not workspace or row["workspace"] == workspace)
+                    and (not model_filter or canonical_model(row["model"]) == model_filter)]
+            for row in available:
+                available_providers[row['provider']] = self._provider_label(row)
+                available_workspaces_set.add(row['workspace'])
+                available_models_set.add(canonical_model(row['model']))
+        available_workspaces = sorted(available_workspaces_set)
         summary = self._empty_metrics()
         workspace_groups: Dict[str, Dict[str, Any]] = {}
         active_groups: Dict[Tuple[str, int], Dict[str, Any]] = {}
         daily_groups: Dict[str, Dict[str, Any]] = {}
-        model_groups: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
-        model_pricing_groups: Dict[Tuple[str, str, str, str], Dict[str, set[str]]] = {}
-        model_source_names: Dict[Tuple[str, str, str, str], set[str]] = {}
+        model_groups: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+        model_pricing_groups: Dict[Tuple[str, str, str, str, str], Dict[str, set[str]]] = {}
+        model_source_names: Dict[Tuple[str, str, str, str, str], set[str]] = {}
         unpriced_model_groups: Dict[Tuple[str, str], int] = {}
         request_sizes: List[int] = []
-        provider_groups: Dict[str, Dict[str, str]] = {}
-        dashboard_rates = {}
-        for record in rows:
-            row = dict(record)
-            quote = self._stored_quote(row, dashboard_rates=dashboard_rates)
-            targets = [summary]
-            if row['source_kind'] == 'codex':
-                request_sizes.append(int(row['total_tokens'] or 0))
-            workspace_key = str(row["workspace"])
-            if workspace_key not in workspace_groups:
-                workspace_groups[workspace_key] = self._empty_metrics()
-            targets.append(workspace_groups[workspace_key])
-            undated = self._hermes_undated(row)
-            day_key = '' if undated else str(row["day"])
-            if not undated:
-                active_key = (day_key, int(row["hour"]))
-                if active_key not in active_groups:
-                    active_groups[active_key] = self._empty_metrics()
-                targets.append(active_groups[active_key])
-                if day_key not in daily_groups:
-                    daily_groups[day_key] = self._empty_metrics()
-                targets.append(daily_groups[day_key])
-            canonical = canonical_model(row["model"])
-            model_key = (
-                day_key,
-                str(row["provider"]),
-                self._provider_label(row),
-                canonical, str(row["source_kind"]),
-            )
-            if model_key not in model_groups:
-                model_groups[model_key] = self._empty_metrics()
-            targets.append(model_groups[model_key])
-            self._accumulate_metrics(targets, row, quote)
-            model_source_names.setdefault(model_key, set()).add(str(row["model"]))
-            pricing_group = model_pricing_groups.setdefault(
-                model_key,
-                {"models": set(), "bands": set(), "sources": set(), "notes": set(), "statuses": set()},
-            )
-            pricing_group["statuses"].add(str(quote["pricing_status"]))
-            if quote["pricing_model"]:
-                pricing_group["models"].add(str(quote["pricing_model"]))
-            if quote["rate_band"]:
-                pricing_group["bands"].add(str(quote["rate_band"]))
-            if quote["source_url"]:
-                pricing_group["sources"].add(str(quote["source_url"]))
-            if quote["note"]:
-                pricing_group["notes"].add(str(quote["note"]))
-            if not quote["is_priced"]:
-                unpriced_key = (str(row["provider"]), canonical)
-                unpriced_model_groups[unpriced_key] = (
-                    unpriced_model_groups.get(unpriced_key, 0)
-                    + int(row["total_tokens"] or 0)
-                )
-            provider_groups[str(row["provider"])] = {
-                "provider": str(row["provider"]),
-                "provider_label": self._provider_label(row),
-            }
+        dashboard_rates: Dict[Any, Dict[str, Any]] = {}
+        excluded_request_count = 0
+        acc = self._accumulate_values
+        if is_tuples:
+            for row in rows:
+                (req_key, ts, r_day, r_hour, prov, raw_model, ws,
+                 in_tok, out_tok, cached_tok, write_tok, reason_tok, tot_tok,
+                 sk, weight, h_meta, speed_key, speed_out, speed_dur, excl,
+                 cache_r, cache_w, ttft_val, p_status, raw_rate,
+                 cost_b, cost_a, save_b, save_a) = row
+                status = str(p_status or "unpriced")
+                is_priced = status in ("priced", "free")
+                rate_snapshot = dashboard_rates.get(raw_rate)
+                if rate_snapshot is None:
+                    rate_snapshot = self._json_object(raw_rate)
+                    dashboard_rates[raw_rate] = rate_snapshot
+                if is_priced and (cost_b is None or cost_a is None):
+                    qres = self._quote_for_usage(
+                        raw_model, prov, ts, in_tok, cached_tok, write_tok, out_tok,
+                        rate_snapshot=rate_snapshot or None)
+                    cost_b = qres["cost_before_discount_usd"]
+                    cost_a = qres["cost_after_discount_usd"]
+                    status = qres["pricing_status"]
+                targets = [summary]
+                tot_i = tot_tok or 0
+                if sk == 'codex':
+                    request_sizes.append(tot_i)
+                elif sk == 'hermes':
+                    excluded_request_count += weight
+                workspace_key = str(ws)
+                ws_group = workspace_groups.get(workspace_key)
+                if ws_group is None:
+                    ws_group = workspace_groups[workspace_key] = self._empty_metrics()
+                targets.append(ws_group)
+                undated = self._hermes_undated(row) if sk == 'hermes' else False
+                day_key = '' if undated else str(r_day)
+                if not undated:
+                    active_key = (day_key, int(r_hour))
+                    act_group = active_groups.get(active_key)
+                    if act_group is None:
+                        act_group = active_groups[active_key] = self._empty_metrics()
+                    targets.append(act_group)
+                    d_group = daily_groups.get(day_key)
+                    if d_group is None:
+                        d_group = daily_groups[day_key] = self._empty_metrics()
+                    targets.append(d_group)
+                raw_m = str(raw_model)
+                canonical = canonical_model(raw_m)
+                prov_id = str(prov)
+                prov_label = 'Hermes 自定义供应商' if (sk == 'hermes' and prov_id == 'custom') else label_fn(prov_id)
+                model_key = (day_key, prov_id, prov_label, canonical, str(sk))
+                m_group = model_groups.get(model_key)
+                if m_group is None:
+                    m_group = model_groups[model_key] = self._empty_metrics()
+                targets.append(m_group)
+                acc(targets, req_key, sk, weight,
+                    in_tok or 0, out_tok or 0, cached_tok or 0, write_tok or 0, reason_tok or 0, tot_i,
+                    speed_key, speed_out or 0, speed_dur or 0.0, excl, bool(cache_r), bool(cache_w), ttft_val,
+                    is_priced, (cost_b or 0.0) if is_priced else 0.0, (cost_a or 0.0) if is_priced else 0.0,
+                    (save_b or 0.0) if is_priced else 0.0, (save_a or 0.0) if is_priced else 0.0)
+                src_names = model_source_names.get(model_key)
+                if src_names is None:
+                    src_names = model_source_names[model_key] = set()
+                src_names.add(raw_m)
+                pricing_group = model_pricing_groups.get(model_key)
+                if pricing_group is None:
+                    pricing_group = model_pricing_groups[model_key] = {
+                        "models": set(), "bands": set(), "sources": set(), "notes": set(), "statuses": set()
+                    }
+                pricing_group["statuses"].add(status)
+                pm = rate_snapshot.get("model")
+                if pm:
+                    pricing_group["models"].add(str(pm))
+                rb = rate_snapshot.get("rate_band")
+                if rb:
+                    pricing_group["bands"].add(str(rb))
+                su = rate_snapshot.get("source")
+                if su:
+                    pricing_group["sources"].add(str(su))
+                nt = rate_snapshot.get("note")
+                if nt:
+                    pricing_group["notes"].add(str(nt))
+                if not is_priced:
+                    unpriced_key = (prov_id, canonical)
+                    unpriced_model_groups[unpriced_key] = unpriced_model_groups.get(unpriced_key, 0) + tot_i
+        else:
+            for row in rows:
+                quote = self._stored_quote(row, dashboard_rates=dashboard_rates)
+                sk = row['source_kind']
+                targets = [summary]
+                if sk == 'codex':
+                    request_sizes.append(int(row['total_tokens'] or 0))
+                elif sk == 'hermes':
+                    excluded_request_count += _request_weight(row)
+                workspace_key = str(row["workspace"])
+                ws_group = workspace_groups.get(workspace_key)
+                if ws_group is None:
+                    ws_group = workspace_groups[workspace_key] = self._empty_metrics()
+                targets.append(ws_group)
+                undated = self._hermes_undated(row) if sk == 'hermes' else False
+                day_key = '' if undated else str(row["day"])
+                if not undated:
+                    active_key = (day_key, int(row["hour"]))
+                    act_group = active_groups.get(active_key)
+                    if act_group is None:
+                        act_group = active_groups[active_key] = self._empty_metrics()
+                    targets.append(act_group)
+                    d_group = daily_groups.get(day_key)
+                    if d_group is None:
+                        d_group = daily_groups[day_key] = self._empty_metrics()
+                    targets.append(d_group)
+                raw_model = str(row["model"])
+                canonical = canonical_model(raw_model)
+                prov_id = str(row["provider"])
+                prov_label = self._provider_label(row)
+                model_key = (day_key, prov_id, prov_label, canonical, str(sk))
+                m_group = model_groups.get(model_key)
+                if m_group is None:
+                    m_group = model_groups[model_key] = self._empty_metrics()
+                targets.append(m_group)
+                self._accumulate_metrics(targets, row, quote)
+                src_names = model_source_names.get(model_key)
+                if src_names is None:
+                    src_names = model_source_names[model_key] = set()
+                src_names.add(raw_model)
+                pricing_group = model_pricing_groups.get(model_key)
+                if pricing_group is None:
+                    pricing_group = model_pricing_groups[model_key] = {
+                        "models": set(), "bands": set(), "sources": set(), "notes": set(), "statuses": set()
+                    }
+                pricing_group["statuses"].add(str(quote["pricing_status"]))
+                if quote["pricing_model"]:
+                    pricing_group["models"].add(str(quote["pricing_model"]))
+                if quote["rate_band"]:
+                    pricing_group["bands"].add(str(quote["rate_band"]))
+                if quote["source_url"]:
+                    pricing_group["sources"].add(str(quote["source_url"]))
+                if quote["note"]:
+                    pricing_group["notes"].add(str(quote["note"]))
+                if not quote["is_priced"]:
+                    unpriced_key = (prov_id, canonical)
+                    unpriced_model_groups[unpriced_key] = (
+                        unpriced_model_groups.get(unpriced_key, 0)
+                        + int(row["total_tokens"] or 0)
+                    )
 
         workspace_distribution = []
         for name, metrics in sorted(workspace_groups.items(), key=lambda item: (-item[1]["total_tokens"], item[0])):
@@ -3956,9 +5181,13 @@ class DashboardDB:
             (50000, 100000, "50K-99.9K"),
             (100000, None, "100K+"),
         )
+        request_sizes.sort()
+        n_sizes = len(request_sizes)
         histogram = []
         for lower, upper, label in bucket_specs:
-            count = sum(1 for value in request_sizes if value >= lower and (upper is None or value < upper))
+            lo = bisect.bisect_left(request_sizes, lower)
+            hi = n_sizes if upper is None else bisect.bisect_left(request_sizes, upper)
+            count = hi - lo
             histogram.append(
                 {
                     "bucket": label,
@@ -3968,12 +5197,21 @@ class DashboardDB:
                     "count": count,
                 }
             )
+        def _sorted_pct(pct: float) -> int:
+            if not n_sizes:
+                return 0
+            if n_sizes == 1:
+                return request_sizes[0]
+            rank = (n_sizes - 1) * pct
+            lower_i = int(rank)
+            upper_i = min(lower_i + 1, n_sizes - 1)
+            return int(round(request_sizes[lower_i] + (request_sizes[upper_i] - request_sizes[lower_i]) * (rank - lower_i)))
         request_token_distribution = {
             "histogram": histogram,
-            "p50": self._percentile(request_sizes, 0.50) if request_sizes or not rows else None,
-            "p90": self._percentile(request_sizes, 0.90) if request_sizes or not rows else None,
-            "p99": self._percentile(request_sizes, 0.99) if request_sizes or not rows else None,
-            "request_count": len(request_sizes),
+            "p50": _sorted_pct(0.50) if n_sizes or not rows else None,
+            "p90": _sorted_pct(0.90) if n_sizes or not rows else None,
+            "p99": _sorted_pct(0.99) if n_sizes or not rows else None,
+            "request_count": n_sizes,
         }
 
         summary_aliases = self._metrics_aliases(summary)
@@ -4016,7 +5254,7 @@ class DashboardDB:
                 today_incomplete = True
         time_attribution = {
             'unallocated_records': len(uncertain),
-            'unallocated_interval_tokens': sum(int(r['total_tokens']) for r in uncertain),
+            'unallocated_interval_tokens': sum(int(r[12] if type(r) is tuple else r['total_tokens']) for r in uncertain),
             'summary_incomplete': summary_incomplete,
             'today_incomplete': today_incomplete,
             'message': ('Hermes 有跨日累计记录，无法精确拆分每日用量；按日图表不计入这些记录。'
@@ -4029,10 +5267,10 @@ class DashboardDB:
             period_days = (current_end - current_start).days + 1
             previous_end = current_start - _dt.timedelta(days=1)
             previous_start = previous_end - _dt.timedelta(days=period_days - 1)
-            previous = self._build_dashboard(
-                0, provider, workspace, model, previous_start.isoformat(), previous_end.isoformat(), False, source_kind)
+            prev_summary = self._build_comparison_summary(
+                provider, workspace, model, previous_start.isoformat(), previous_end.isoformat(), source_kind)
             comparison = {
-                "summary": previous["summary"],
+                "summary": prev_summary,
                 "start_date": previous_start.isoformat(),
                 "end_date": previous_end.isoformat(),
             }
@@ -4050,7 +5288,7 @@ class DashboardDB:
                 "workspace": workspace,
                 "providers": sorted(available_providers),
                 "workspaces": available_workspaces,
-                "models": sorted({canonical_model(row['model']) for row in available}),
+                "models": sorted(available_models_set),
                 "model": selected_model,
             },
             "request_metrics": {
@@ -4059,8 +5297,8 @@ class DashboardDB:
                 'reason': ('不适用：Hermes 聚合用量未提供请求边界、速度、TTFT、上下文窗口及父子代理关系。'
                            if source_kind == 'hermes'
                            else '仅含 Codex；Hermes 未提供' if source_kind != 'codex' else ''),
-                'sample_request_count': len(request_sizes),
-                'excluded_request_count': sum(_request_weight(r) for r in rows if r['source_kind'] == 'hermes'),
+                'sample_request_count': n_sizes,
+                'excluded_request_count': excluded_request_count,
             },
             "summary": summary_aliases,
             "time_attribution": time_attribution,
@@ -4084,6 +5322,50 @@ class DashboardDB:
             "daily_model_summary": daily_model_usage,
         }
 
+    def _build_comparison_summary(
+        self,
+        provider: Optional[str],
+        workspace: Optional[str],
+        model: Optional[str],
+        start_date: str,
+        end_date: str,
+        source_kind=None,
+    ) -> Dict[str, Any]:
+        rows = self._fetch_rows(0, provider, workspace, model,
+                                start_date=start_date, end_date=end_date, source_kind=source_kind)
+        summary = self._empty_metrics()
+        targets = (summary,)
+        dashboard_rates: Dict[Any, Dict[str, Any]] = {}
+        if rows and type(rows[0]) is tuple:
+            acc = self._accumulate_values
+            for row in rows:
+                (req_key, ts, _day, _hour, prov, raw_model, _ws,
+                 in_tok, out_tok, cached_tok, write_tok, reason_tok, tot_tok,
+                 sk, weight, _h_meta, speed_key, speed_out, speed_dur, excl,
+                 cache_r, cache_w, ttft_val, p_status, raw_rate,
+                 cost_b, cost_a, save_b, save_a) = row
+                is_priced = (p_status or "unpriced") in ("priced", "free")
+                if is_priced and (cost_b is None or cost_a is None):
+                    rs = dashboard_rates.get(raw_rate)
+                    if rs is None:
+                        rs = self._json_object(raw_rate)
+                        dashboard_rates[raw_rate] = rs
+                    qres = self._quote_for_usage(
+                        raw_model, prov, ts, in_tok, cached_tok, write_tok, out_tok,
+                        rate_snapshot=rs or None)
+                    cost_b = qres["cost_before_discount_usd"]
+                    cost_a = qres["cost_after_discount_usd"]
+                acc(targets, req_key, sk, weight,
+                    in_tok or 0, out_tok or 0, cached_tok or 0, write_tok or 0, reason_tok or 0, tot_tok or 0,
+                    speed_key, speed_out or 0, speed_dur or 0.0, excl, bool(cache_r), bool(cache_w), ttft_val,
+                    is_priced, (cost_b or 0.0) if is_priced else 0.0, (cost_a or 0.0) if is_priced else 0.0,
+                    (save_b or 0.0) if is_priced else 0.0, (save_a or 0.0) if is_priced else 0.0)
+        else:
+            for row in rows:
+                quote = self._stored_quote(row, dashboard_rates=dashboard_rates)
+                self._accumulate_metrics(targets, row, quote)
+        return self._metrics_aliases(summary)
+
     def storage_status(self) -> Dict[str, Any]:
         with self._lock:
             snapshots = self._connection.execute("SELECT COUNT(*) FROM history_snapshots").fetchone()[0]
@@ -4093,17 +5375,9 @@ class DashboardDB:
                 "database_bytes": size, "snapshots": snapshots}
 
     def counts(self) -> Dict[str, int]:
-        # Capture one database generation before opening the read connection.
-        # Old DB files are retained after relocation, so this reader stays valid
-        # even if a cutover completes immediately afterwards.
-        with self._lock:
-            db_path = self.db_path
-        reader = sqlite3.connect(str(db_path), timeout=5.0)
-        try:
+        with self._reader() as reader:
             files = reader.execute("SELECT COUNT(*) FROM source_files").fetchone()[0]
-            records = reader.execute("SELECT COUNT(*) FROM usage_records").fetchone()[0]
-        finally:
-            reader.close()
+            records = reader.execute("SELECT COUNT(*) FROM history_requests").fetchone()[0]
         return {"source_files": int(files), "usage_records": int(records)}
 
 
@@ -4324,6 +5598,8 @@ class DashboardService:
 
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "CodexTokenDashboard/1.0"
+    _static_cache: Dict[str, Tuple[int, int, bytes, bytes, str]] = {}
+    _static_cache_lock = threading.Lock()
 
     @property
     def app(self) -> Tuple[DashboardService, str]:
@@ -4334,14 +5610,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # The API must never echo request parameters or rollout data into logs.
         return
 
+    def _accepts_gzip(self) -> bool:
+        headers = getattr(self, "headers", None)
+        if not headers:
+            return False
+        encoding = headers.get("Accept-Encoding") or ""
+        return "gzip" in encoding.lower()
+
     def _write_json(self, value: Mapping[str, Any], status: int = HTTPStatus.OK, *, allow_nan: bool = True) -> None:
         body = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=allow_nan).encode("utf-8")
+        use_gzip = len(body) >= 1024 and self._accepts_gzip()
+        payload = gzip.compress(body, compresslevel=5) if use_gzip else body
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def _query(self) -> Dict[str, str]:
         parsed = parse_qs(urlparse(self.path).query, keep_blank_values=False)
@@ -4524,21 +5812,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._write_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
             return
         try:
-            body = path.read_bytes()
+            st = path.stat()
+            cache_key = str(path)
+            with self._static_cache_lock:
+                cached = self._static_cache.get(cache_key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                _, _, body, gz_body, etag = cached
+            else:
+                body = path.read_bytes()
+                gz_body = gzip.compress(body, compresslevel=6)
+                etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                with self._static_cache_lock:
+                    self._static_cache[cache_key] = (st.st_mtime_ns, st.st_size, body, gz_body, etag)
         except OSError:
             self._write_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+            return
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
             return
         # The dashboard serves a fixed set of assets. Avoid OS MIME database
         # initialization on concurrent requests during the first page load.
         content_type = {".js": "text/javascript", ".css": "text/css", ".html": "text/html"}.get(
             path.suffix, "application/octet-stream")
+        use_gzip = len(body) >= 512 and len(gz_body) < len(body) and self._accepts_gzip()
+        payload = gz_body if use_gzip else body
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("ETag", etag)
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def do_GET(self) -> None:  # noqa: N802 (stdlib handler API)
         service, _host = self.app

@@ -57,11 +57,17 @@
   const number = value => nf.format(Math.round(Math.max(0, numeric(value))));
   const knownNumber = value => value === undefined || value === null ? '—' : number(value);
   const compact = value => numeric(value) >= 10000 ? compactNf.format(Math.max(0, numeric(value))) : number(value);
+  const currencyNfs = {
+    2: new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    3: new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 3 }),
+    6: new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
+  };
+  const timestampDf = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
   const currency = value => {
     const amount = Math.max(0, numeric(value));
     const digits = amount >= 1 ? 2 : amount >= .01 ? 3 : 6;
     const rounded = Number(amount.toFixed(digits));
-    return rounded === 0 ? '$0' : `$${new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: digits }).format(rounded)}`;
+    return rounded === 0 ? '$0' : `$${currencyNfs[digits].format(rounded)}`;
   };
   const currencyExact = value => `$${Math.max(0, numeric(value)).toFixed(6)}`;
   const cachePercent = (value, available) => cacheMetrics.formatPercent(value, available);
@@ -82,7 +88,7 @@
   const timestamp = value => {
     if (!value) return '—';
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? str(value, '—') : new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' }).format(date);
+    return Number.isNaN(date.getTime()) ? str(value, '—') : timestampDf.format(date);
   };
   const totalOf = row => numeric(get(row, 'total', 'total_tokens', 'totalTokens', 'tokens')) || numeric(get(row, 'input', 'input_tokens', 'inputTokens')) + numeric(get(row, 'output', 'output_tokens', 'outputTokens'));
   const requestsOf = row => numeric(get(row, 'requests', 'request_count', 'requestCount', 'calls', 'count'));

@@ -283,11 +283,17 @@
     return cacheMetrics.formatPercent(value, available);
   }
 
+  const currencyFormatters = {
+    2: new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    3: new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 3 }),
+    6: new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
+  };
+
   function formatCurrency(value) {
     const number = Math.max(0, toNumber(value));
     const decimals = number >= 1 ? 2 : number >= .01 ? 3 : 6;
     const rounded = Number(number.toFixed(decimals));
-    return rounded === 0 ? '$0' : `$${new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: decimals }).format(rounded)}`;
+    return rounded === 0 ? '$0' : `$${currencyFormatters[decimals].format(rounded)}`;
   }
 
   function formatCurrencyDetailed(value) {

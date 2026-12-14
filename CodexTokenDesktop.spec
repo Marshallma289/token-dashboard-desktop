@@ -14,13 +14,17 @@ skills_server_modules = [
     'skills_autosync', 'skills_upstream', 'skills_translation',
 ]
 
-# These renderers are not used by either supported desktop package. Keep the
-# WinForms/MSHTML fallback on Windows: WinForms hosts EdgeChromium as well.
+# These renderers and unused stdlib packages are not needed by either supported
+# desktop package. Keep WinForms/MSHTML fallback on Windows: WinForms hosts EdgeChromium.
 excluded_modules = [
     'webview.platforms.android', 'webview.platforms.gtk',
     'webview.platforms.qt', 'webview.platforms.cef',
     'qtpy', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6',
     'gi', 'kivy', 'cefpython3',
+    'tkinter', '_tkinter', 'turtle', 'turtledemo', 'idlelib',
+    'unittest', 'pydoc', 'pydoc_data', 'doctest', 'test',
+    'ensurepip', 'venv', 'xmlrpc', 'ftplib', 'imaplib',
+    'poplib', 'smtplib', 'telnetlib', 'pdb', 'curses',
 ]
 if is_macos:
     excluded_modules += [
@@ -49,7 +53,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=excluded_modules,
     noarchive=False,
-    optimize=0,
+    optimize=2,
 )
 
 if not is_macos:
@@ -82,7 +86,11 @@ if not is_macos:
 
 # Both executables use the native files in the shared directory. The CLI only
 # sends loopback HTTP requests, so omit the server modules from its own PYZ.
-cli_analysis = Analysis(['skills_service.py'], excludes=skills_server_modules)
+cli_analysis = Analysis(
+    ['skills_service.py'],
+    excludes=[*excluded_modules, *skills_server_modules],
+    optimize=2,
+)
 
 exe = EXE(
     PYZ(a.pure),

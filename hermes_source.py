@@ -36,27 +36,35 @@ class HermesSource:
         self.path = Path(path)
         self.timezone = timezone or dt.datetime.now().astimezone().tzinfo
 
+    def _signature(self):
+        result = []
+        for p in (self.path, Path(str(self.path) + '-wal')):
+            try:
+                st = p.stat()
+                result.append((st.st_size, st.st_mtime_ns))
+            except FileNotFoundError:
+                result.append(None)
+        return result
+
     @contextmanager
     def _readonly_snapshot(self):
         # Even mode=ro may create/update WAL shared-memory beside the source.
         # Copy DB + committed WAL with ordinary read handles, then let SQLite
         # create its private WAL index only inside this disposable directory.
-        paths = [self.path, Path(str(self.path) + '-wal')]
-        def signature():
-            return [(p.stat().st_size, p.stat().st_mtime_ns) if p.exists() else None for p in paths]
+        wal_src = Path(str(self.path) + '-wal')
         with tempfile.TemporaryDirectory(prefix='hermes-read-') as folder:
             target = Path(folder) / 'state.db'
             for _ in range(3):
-                before = signature()
+                before = self._signature()
                 shutil.copyfile(self.path, target)
                 wal = Path(str(target) + '-wal')
                 wal.unlink(missing_ok=True)
                 try:
                     if before[1] is not None:
-                        shutil.copyfile(paths[1], wal)
+                        shutil.copyfile(wal_src, wal)
                 except FileNotFoundError:
                     continue
-                if signature() == before:
+                if self._signature() == before:
                     self.read_signature = json.dumps(before)
                     break
             else:
@@ -67,6 +75,11 @@ class HermesSource:
     def read(self, previous=None, previous_signature=None):
         if not self.path.is_file():
             return [], (None, 0)
+        if previous is not None and previous_signature is not None:
+            current_sig = json.dumps(self._signature())
+            if current_sig == previous_signature:
+                self.read_signature = current_sig
+                return None, tuple(previous)
         with self._readonly_snapshot() as connection:
             connection.row_factory = sqlite3.Row
             watermark = tuple(connection.execute(

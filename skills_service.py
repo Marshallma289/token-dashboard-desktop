@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 _locks = WeakValueDictionary()
 _locks_guard = threading.Lock()
-AGENTS = ("codex", "hermes")
+AGENTS = ("codex", "hermes", "antigravity")
 MAX_BODY = 1024 * 1024
 ACTIVITY_LIMIT = 500
 _ACTIVITY_BYTES = 128 * 1024

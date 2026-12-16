@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const agents = { codex: 'Codex', hermes: 'Hermes' };
+  const agents = { codex: 'Codex', hermes: 'Hermes', antigravity: 'Antigravity' };
   const views = { library: '技能库', installed: '已装', external: '外部', market: '市场', backup: '备份', settings: '设置' };
   const sourceNames = { local: '本地', archive: '压缩包', github: 'GitHub', git: 'Git', market: 'skills.sh', 'skills.sh': 'skills.sh', external: '外部', imported: '已导入', builtin: '内置' };
   const importModes = { local: ['本地目录', '路径', '技能目录或包含技能的上级目录'], archive: ['压缩包', '压缩包路径', '服务主机上的 .zip 或 .skill 文件'], github: ['GitHub', '仓库地址', 'https://github.com/owner/repo'] };
@@ -9,6 +9,7 @@
     layers: 'M12 2 2 7l10 5 10-5-10-5ZM2 12l10 5 10-5M2 17l10 5 10-5',
     terminal: 'M4 4h16v16H4zM8 9l3 3-3 3m5 0h3',
     hermes: 'M12 2 5 13h6l-1 9 9-12h-6l1-8',
+    antigravity: 'M12 3l8 16-8-4-8 4 8-16Z',
     plus: 'M12 5v14M5 12h14', search: 'M21 21l-4.4-4.4M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z',
     refresh: 'M20 7v5h-5M4 17v-5h5m11-.5a8 8 0 0 0-14-5m-2 6a8 8 0 0 0 14 5',
     close: 'm6 6 12 12M18 6 6 18', package: 'm12 3 9 5v8l-9 5-9-5V8l9-5Zm0 10 9-5m-9 5L3 8m9 5v8',
@@ -380,7 +381,7 @@
     const counts = { library: visible.filter(skill => !isExternal(skill)).length, installed: installedSkills(visible).length, external: visible.filter(isExternal).length };
     const root = rootPath(ws.data?.root ?? ws.rootInfo);
     host.innerHTML = `<div class="skills-context">
-      <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'codex' ? 'terminal' : 'hermes')}</span><div><h2>${agents[active]} 全局工作区</h2>${root ? `<code title="${esc(root)}">${esc(root)}</code>` : ''}</div></div>
+      <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'codex' ? 'terminal' : active === 'hermes' ? 'hermes' : 'antigravity')}</span><div><h2>${agents[active]} 全局工作区</h2>${root ? `<code title="${esc(root)}">${esc(root)}</code>` : ''}</div></div>
       <div class="skills-context-tools"><div class="skills-segment" role="group" aria-label="全局工作区">${Object.entries(agents).map(([key, label]) => `<button type="button" data-skill-action="agent" data-value="${key}" aria-pressed="${key === active}">${label}</button>`).join('')}</div>${btn('刷新', 'refresh', { glyph: 'refresh', disabled: ws.pending.has('state') || !!ws.busy })}${btn('导入技能', 'import', { glyph: 'plus', tone: 'primary', disabled: !!ws.busy })}</div>
     </div>
     <nav class="skills-nav" aria-label="技能管理页面">${Object.entries(views).map(([key, label]) => `<button type="button" data-skill-action="view" data-value="${key}" ${key === ws.view ? 'aria-current="page"' : ''}><span>${label}</span>${ws.data && key in counts ? `<span class="skills-count">${counts[key]}</span>` : ''}</button>`).join('')}</nav>

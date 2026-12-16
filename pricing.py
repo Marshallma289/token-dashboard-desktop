@@ -19,11 +19,13 @@ OPENAI_PRICING_URL = "https://developers.openai.com/api/docs/pricing"
 DEEPSEEK_PRICING_URL = "https://api-docs.deepseek.com/quick_start/pricing/"
 QWEN_PRICING_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing"
 XIAOMI_PRICING_URL = "https://xiaomimimo.com"
+GOOGLE_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 TOKENS_PER_MILLION = 1_000_000
 _DEC_ZERO = Decimal(0)
 _DEC_ONE = Decimal(1)
 _DEC_MILLION = Decimal(TOKENS_PER_MILLION)
 OPENAI_LONG_CONTEXT_THRESHOLD = 272_000
+GEMINI_LONG_CONTEXT_THRESHOLD = 200_000
 SOL_FLAT_RATE_NOTE = ("GPT-6.1 Sol uses standard rates at all context lengths in this catalog; "
                       "official API long-context surcharges are not included.")
 GPT_62_FLAT_RATE_NOTE = ("GPT-6.2 uses standard rates at all context lengths in this catalog; "
@@ -174,6 +176,30 @@ XIAOMI_RATES: Dict[str, TokenRates] = {
 }
 
 
+# Google Gemini / Antigravity PAYG reference rates (USD per million tokens).
+GEMINI_RATES: Dict[str, Tuple[TokenRates, Optional[TokenRates]]] = {
+    "gemini-4-neon": (TokenRates(3.0, 0.15, 3.0, 15.0), None),
+    "gemini-4-hydrogen": (TokenRates(1.5, 0.075, 1.5, 7.5), None),
+    "gemini-4-carbon": (TokenRates(4.0, 0.2, 4.0, 20.0), None),
+    "gemini-3.1-pro-preview": (
+        TokenRates(2.0, 0.2, 2.0, 12.0),
+        TokenRates(4.0, 0.4, 4.0, 18.0),
+    ),
+    "gemini-3.1-pro": (
+        TokenRates(2.0, 0.2, 2.0, 12.0),
+        TokenRates(4.0, 0.4, 4.0, 18.0),
+    ),
+    "gemini-2.5-flash-lite": (TokenRates(0.1, 0.01, 0.1, 0.4), None),
+}
+
+GEMINI_NOTES = {
+    "gemini-4-neon": "Gemini 4 Neon global PAYG reference rates; custom rules override.",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen global PAYG reference rates; custom rules override.",
+    "gemini-4-carbon": ("Gemini 4 Carbon standard PAYG reference estimate; regional or tier schedules "
+                        "may differ and can be overridden in pricing rules."),
+}
+
+
 MODEL_ALIASES = {
     # Relays and provider routers can prefix the provider id onto the model
     # name they report (for example "deepseek/deepseek-flash"); such names
@@ -186,7 +212,18 @@ MODEL_ALIASES = {
     "deepseek-v4-flash-vision-exp": "deepseek-flash",
     "qwen3.8-max-0902": "qwen3.8-max",
     "gpt-daybreak-blue-latest": "gpt-5.6-sol",
+    "google/gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
+    "google/gemini-3.1-pro": "gemini-3.1-pro",
+    "google/gemini-2.5-flash-lite": "gemini-2.5-flash-lite",
 }
+
+for _gemini_base in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"):
+    MODEL_ALIASES[f"google/{_gemini_base}"] = _gemini_base
+    MODEL_ALIASES[f"antigravity/{_gemini_base}"] = _gemini_base
+    for _effort in ("low", "medium", "high", "xhigh", "extra"):
+        MODEL_ALIASES[f"{_gemini_base}-{_effort}"] = _gemini_base
+        MODEL_ALIASES[f"google/{_gemini_base}-{_effort}"] = _gemini_base
+        MODEL_ALIASES[f"antigravity/{_gemini_base}-{_effort}"] = _gemini_base
 
 
 # Explicit local estimation policy; this is not a published API price.
@@ -709,6 +746,23 @@ class PricingCatalog:
                 effective_at=f"{PRICING_REFERENCE_DATE}T00:00:00Z",
             )
 
+        gemini_prices = GEMINI_RATES.get(pricing_model)
+        if gemini_prices is not None:
+            short_rates, long_rates = gemini_prices
+            rates = short_rates
+            band = "standard"
+            if not aggregate and long_rates is not None and int(input_tokens or 0) > GEMINI_LONG_CONTEXT_THRESHOLD:
+                rates = long_rates
+                band = "long_context"
+            return _priced_quote(
+                model=pricing_model, rates=rates, multiplier=1, timestamp=timestamp,
+                input_tokens=input_tokens, cached_input_tokens=cached_input_tokens,
+                cache_write_input_tokens=cache_write_input_tokens, output_tokens=output_tokens,
+                rate_band=band, source_url=GOOGLE_PRICING_URL,
+                effective_at="2026-12-16T00:00:00Z",
+                note=GEMINI_NOTES.get(pricing_model),
+            )
+
         return _unpriced_quote(
             pricing_model or str(model or "unknown"),
             UNPRICED_MODELS.get(pricing_model, "No official price is configured for this model."),
@@ -886,6 +940,31 @@ def _build_static_metadata_models() -> tuple[Dict[str, object], ...]:
     models.extend(
         {
             "model": model,
+            "status": "priced",
+            "short_context": {
+                "input": short.input,
+                "cached_input": short.cached_input,
+                "cache_write": short.cache_write,
+                "output": short.output,
+            },
+            "long_context": (
+                {
+                    "input": long.input,
+                    "cached_input": long.cached_input,
+                    "cache_write": long.cache_write,
+                    "output": long.output,
+                }
+                if long
+                else None
+            ),
+            "source": GOOGLE_PRICING_URL,
+            "note": GEMINI_NOTES.get(model),
+        }
+        for model, (short, long) in GEMINI_RATES.items()
+    )
+    models.extend(
+        {
+            "model": model,
             "status": "unpriced",
             "reason": reason,
         }
@@ -899,6 +978,7 @@ _STATIC_METADATA_SOURCES = (
     DEEPSEEK_PRICING_URL,
     QWEN_PRICING_URL,
     XIAOMI_PRICING_URL,
+    GOOGLE_PRICING_URL,
 )
 _STATIC_METADATA_MODELS = _build_static_metadata_models()
 _STATIC_METADATA_NOTES = (
@@ -908,6 +988,7 @@ _STATIC_METADATA_NOTES = (
     "DeepSeek Chinese public-holiday exceptions are not inferred from rollout logs; weekday peak windows are applied literally.",
     "Qwen pricing uses Alibaba Cloud Model Studio international rates because rollout logs do not record a deployment region.",
     "Xiaomi MiMo cache-write input tokens are estimated at ordinary input rates because no separate cache-write rate is published in the pricing table.",
+    "Gemini PAYG reference rates apply to Antigravity and Gemini models; thinking/reasoning tokens are billed at the output rate, and long-context models switch above 200000 input tokens.",
     "Built-in reference prices match by model name; configured provider/model rules override them.",
     "Estimates use current published reference rates applied to historical token usage and are not billing statements.",
 )

@@ -1,5 +1,11 @@
 # Codex Token Dashboard
 
+## 1.9.0：新增 Antigravity（反重力）用量统计与技能管理
+
+- **Antigravity 用量数据源**：只读扫描本机 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`（支持 `ANTIGRAVITY_HOME` 与 `--antigravity-root` 覆盖），顶部“数据源”新增 `Antigravity` 筛选，支持增量扫描、历史留存、单次请求耗时/速度估算（`tool_calls` → 工具派发）、`invoke_subagent` 主/子代理任务关联与诊断视图。
+- **缓存归一化与 Gemini 参考定价**：自动将 Antigravity 并列记录的未缓存输入与 `cache_read_tokens` 归一化为看板统一口径，精确计算未缓存输入、缓存命中率与缓存省费；内置 Gemini 4 Neon / Hydrogen / Carbon（含 `-low` / `-medium` / `-high` / `-xhigh` / `-extra` 思考等级后缀映射）、Gemini 3.1 Pro 与 Gemini 2.5 Flash-Lite 公开 PAYG 参考价，可在“价格规则”按供应商 `antigravity` 自定义覆盖。
+- **Antigravity 全局技能管理**：左侧 **技能管理** 新增独立的 `Antigravity` 工作区，默认管理 `~/.gemini/config/skills`（支持 `ANTIGRAVITY_SKILLS_HOME` / `GEMINI_CONFIG_HOME` 覆盖），支持 CLI `--agent antigravity` 与独立 Git 同步分支 `skills-antigravity`。
+
 ## 1.8.9：性能与存储优化、稳定性与并发修复
 
 - **扫描与查询提速**：Codex 日志改为分块流式解析并支持多文件并发扫描（大日志按总字节限流，显著降低峰值内存）；Hermes 数据源增加文件签名预检，无变更时跳过临时库拷贝；定价引擎新增规范名与费率缓存及精确整数缩放计算；看板、请求分页、任务、会话与重计价预览全面改为轻量元组查询与连接池复用，综合工作负载速度提升超过两倍。
@@ -252,6 +258,24 @@ python backend.py serve --db work/hermes-usage.sqlite3 --root work/empty-codex -
 ```
 
 升级前的历史库会保存在 `.pre-hermes.bak`；升级不会清空历史。
+
+### Antigravity（反重力）数据源
+
+桌面版和浏览器模式同时支持 **Antigravity（反重力）** 的本地会话用量统计与全局技能管理，顶部“数据源”筛选与左侧 **技能管理** 均可直接选择 **Antigravity**。
+
+- **日志目录优先级**：`--antigravity-root` → `$ANTIGRAVITY_HOME/brain` → `~/.gemini/antigravity/brain`。支持传入 `brain` 根目录、单个会话目录或单个 `transcript.jsonl` 文件。只读扫描 `<conversation-id>/.system_generated/logs/transcript.jsonl`，不修改或写入 Antigravity 原目录。
+- **Token 口径与缓存归一化**：Antigravity 原始日志将 `input_tokens` 记为未缓存输入（与 `cache_read_tokens` 并列）；读取时会自动换算为看板统一的“Input 包含缓存”口径（`input_tokens = uncached + cache_read + cache_write`），确保总 Token、未缓存输入、缓存命中率及费用拆分均精确无误。
+- **参考定价与自定义覆盖**：内置 Gemini 4 Neon（`$3 / $0.15 / $15` per 1M）、Gemini 4 Hydrogen（`$1.50 / $0.075 / $7.50`）、Gemini 4 Carbon（`$4 / $0.20 / $20`）以及 Gemini 3.1 Pro / 2.5 Flash-Lite 公开 PAYG 参考价（支持 `-low` / `-medium` / `-high` / `-xhigh` / `-extra` 思考等级后缀映射）；订阅制或自定义渠道可在“价格规则”按供应商 `antigravity` 与对应模型覆盖。
+- **单次请求与子代理关联**：若日志中的模型响应紧跟工具执行步骤（`tool_calls` → `GENERIC`），会自动估算单次请求耗时与输出速度；若父会话通过 `invoke_subagent` 派发子会话，会自动关联主/子代理关系并在任务分组中展示。
+- **Antigravity 全局技能目录**：技能管理新增独立工作区 `antigravity`，默认目录为 `~/.gemini/config/skills`（可通过环境变量 `ANTIGRAVITY_SKILLS_HOME` 或 `GEMINI_CONFIG_HOME` 覆盖），支持 CLI `--agent antigravity` 与独立 Git 备份分支 `skills-antigravity`。
+
+命令行示例：
+
+```powershell
+python backend.py scan --db work/ag-usage.sqlite3 --root work/empty-codex --hermes-db work/missing-hermes.db --antigravity-root ~/.gemini/antigravity/brain
+python backend.py summary --db work/ag-usage.sqlite3 --root work/empty-codex --hermes-db work/missing-hermes.db --source-kind antigravity --days 0
+python skills_service.py --agent antigravity --op state
+```
 
 ### Codex 日志来源
 

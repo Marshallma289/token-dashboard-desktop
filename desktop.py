@@ -199,6 +199,7 @@ class DesktopRuntime:
         providers_path: Optional[Path] = None,
         interval: Optional[float] = None,
         hermes_db: Optional[Path] = None,
+        antigravity_root: Optional[Path] = None,
     ) -> None:
         data_dir = local_data_dir()
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -207,12 +208,15 @@ class DesktopRuntime:
             if sys.platform != "darwin":
                 candidates.insert(0, application_dir() / "providers.json")
             providers_path = next((path for path in candidates if path.is_file()), None)
+        from antigravity_source import resolve_antigravity_root
         from hermes_source import resolve_hermes_paths
         self.database = database or DashboardDB(
             db_path or _configured_database(),
             providers_path=providers_path,
             hermes_db=resolve_hermes_paths(hermes_db)[0],
             hermes_explicit=hermes_db is not None or bool(os.environ.get("HERMES_HOME")),
+            antigravity_root=resolve_antigravity_root(antigravity_root),
+            antigravity_explicit=antigravity_root is not None or bool(os.environ.get("ANTIGRAVITY_HOME")),
         )
         self._owns_database = database is None
         self._data_dir = data_dir
@@ -399,7 +403,7 @@ class DesktopBridge:
     def _choose_skills_path(self, agent: str, *, archive: bool) -> Mapping[str, Any]:
         # Selection returns only a path. The skills preview/import service owns
         # validation and all writes, regardless of how the path was entered.
-        if agent not in ("codex", "hermes"):
+        if agent not in ("codex", "hermes", "antigravity"):
             return {"ok": False, "error": "invalid_agent"}
         try:
             if not self._is_skills_dialog_origin():
@@ -754,6 +758,8 @@ def _gui_smoke_profile(root: Path):
         "XDG_CACHE_HOME": root / "cache",
         "CODEX_HOME": root / "codex",
         "HERMES_HOME": root / "hermes",
+        "ANTIGRAVITY_HOME": root / "antigravity",
+        "ANTIGRAVITY_SKILLS_HOME": root / "antigravity-skills",
     }
     previous = {key: os.environ.get(key) for key in paths}
     try:
@@ -853,7 +859,8 @@ def run_gui_smoke_test(mark=lambda _: None) -> Mapping[str, Any]:
                         for kind, payload in rows), encoding="utf-8",
             )
             runtime = DesktopRuntime(db_path=root / "usage.sqlite3", providers_path=root / "providers.json",
-                                     hermes_db=root / "missing-hermes.sqlite3")
+                                     hermes_db=root / "missing-hermes.sqlite3",
+                                     antigravity_root=root / "missing-antigravity")
             try:
                 mark("Starting dashboard runtime")
                 url = runtime.start()
@@ -997,8 +1004,9 @@ def main() -> int:
         if getattr(sys, 'frozen', False) and '--update-job' in sys.argv:
             os.chdir(installation_dir())
         _wait_for_webview_cleanup()
-        runtime = (DesktopRuntime(hermes_db=Path(sys.argv[sys.argv.index('--hermes-db') + 1]))
-                   if '--hermes-db' in sys.argv else DesktopRuntime())
+        hermes_arg = Path(sys.argv[sys.argv.index('--hermes-db') + 1]) if '--hermes-db' in sys.argv else None
+        ag_arg = Path(sys.argv[sys.argv.index('--antigravity-root') + 1]) if '--antigravity-root' in sys.argv else None
+        runtime = DesktopRuntime(hermes_db=hermes_arg, antigravity_root=ag_arg)
         url = runtime.start()
         bridge = DesktopBridge(runtime)
         window = _create_dashboard_window(webview, url, bridge)

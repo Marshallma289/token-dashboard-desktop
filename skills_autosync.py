@@ -21,7 +21,7 @@ import skills_backup as backup
 from skills_core import SkillLibrary, SkillError, absolute, plain
 
 
-AGENTS = ('codex', 'hermes')
+AGENTS = ('codex', 'hermes', 'antigravity')
 OPS = frozenset({'autosync_status', 'autosync_set', 'autosync_resume'})
 _PAUSE = {'sync_conflict', 'sync_conflict_stale', 'remote_missing', 'remote_changed', 'deployments_active',
           'concurrent_changes'}
@@ -235,7 +235,7 @@ class AutoSyncManager:
 
     def _get(self, agent):
         if agent not in AGENTS:
-            raise SkillError('invalid_agent', 'Choose Codex or Hermes')
+            raise SkillError('invalid_agent', 'Choose Codex, Hermes, or Antigravity')
         return self._states[agent]
 
     def status(self, agent):

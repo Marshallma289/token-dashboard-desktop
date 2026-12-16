@@ -48,6 +48,7 @@ DEFAULT_PROVIDER_CONFIG = APP_DIR / "providers.json"
 PARSER_SCHEMA_VERSION = 8
 DEFAULT_SCAN_INTERVAL_SECONDS = 60.0
 APP_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
+VALID_SOURCE_KINDS = ("codex", "hermes", "antigravity")
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -306,8 +307,12 @@ class ProviderCatalog:
 
     def __init__(self, config_path: Optional[Path] = None) -> None:
         self._lock = threading.RLock()
-        self.labels: Dict[str, str] = {"openai": "OpenAI 官方"}
-        self.alias_to_provider: Dict[str, str] = {"openai": "openai", "OpenAI 官方".casefold(): "openai"}
+        self.labels: Dict[str, str] = {"openai": "OpenAI 官方", "antigravity": "Antigravity"}
+        self.alias_to_provider: Dict[str, str] = {
+            "openai": "openai",
+            "OpenAI 官方".casefold(): "openai",
+            "antigravity": "antigravity",
+        }
         self.config_path = Path(config_path) if config_path else DEFAULT_PROVIDER_CONFIG
         self._stat_signature: Optional[Tuple[Any, ...]] = None
         self._reload_gen: int = 0
@@ -334,8 +339,12 @@ class ProviderCatalog:
             if sig == self._stat_signature and self.labels:
                 return
             start_gen = self._reload_gen
-        new_labels: Dict[str, str] = {"openai": "OpenAI 官方"}
-        new_aliases: Dict[str, str] = {"openai": "openai", "OpenAI 官方".casefold(): "openai"}
+        new_labels: Dict[str, str] = {"openai": "OpenAI 官方", "antigravity": "Antigravity"}
+        new_aliases: Dict[str, str] = {
+            "openai": "openai",
+            "OpenAI 官方".casefold(): "openai",
+            "antigravity": "antigravity",
+        }
         cache_sig: Optional[Tuple[Any, ...]] = sig
         if len(sig) >= 3 and path is not None:
             try:
@@ -765,6 +774,9 @@ class ScanResult:
     hermes_rows_read: int = 0
     hermes_unavailable: int = 0
     hermes_source_errors: int = 0
+    antigravity_rows_read: int = 0
+    antigravity_unavailable: int = 0
+    antigravity_source_errors: int = 0
     source_paths: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, int]:
@@ -781,6 +793,9 @@ class ScanResult:
             "hermes_rows_read": self.hermes_rows_read,
             "hermes_unavailable": self.hermes_unavailable,
             "hermes_source_errors": self.hermes_source_errors,
+            "antigravity_rows_read": self.antigravity_rows_read,
+            "antigravity_unavailable": self.antigravity_unavailable,
+            "antigravity_source_errors": self.antigravity_source_errors,
         }
 
 
@@ -1523,6 +1538,8 @@ class DashboardDB:
         clock: Optional[Callable[[], _dt.datetime]] = None,
         hermes_db: Optional[Path | str] = None,
         hermes_explicit: Optional[bool] = None,
+        antigravity_root: Optional[Path | str] = None,
+        antigravity_explicit: Optional[bool] = None,
     ) -> None:
         self.db_path = Path(db_path).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1536,6 +1553,10 @@ class DashboardDB:
         # Direct library callers opt in; executable entry points resolve defaults.
         self.hermes_db = Path(hermes_db) if hermes_db is not None else None
         self._hermes_explicit = hermes_db is not None if hermes_explicit is None else hermes_explicit
+        self.antigravity_root = Path(antigravity_root) if antigravity_root is not None else None
+        self._antigravity_explicit = (
+            antigravity_root is not None if antigravity_explicit is None else antigravity_explicit
+        )
         self.pricing = PricingCatalog()
         self.database_recovery: Optional[Dict[str, Any]] = None
         self.database_migration: Optional[Dict[str, Any]] = None
@@ -3315,8 +3336,10 @@ class DashboardDB:
                 result = self._scan_files(force=True) if force else self._scan_files()
                 if force:
                     self._scan_hermes(result, force=True)
+                    self._scan_antigravity(result, force=True)
                 else:
                     self._scan_hermes(result)
+                    self._scan_antigravity(result)
                 return result
             except Exception:
                 with self._lock:
@@ -3412,6 +3435,158 @@ class DashboardDB:
             result.files_scanned += 1
             result.hermes_rows_read += len(rows)
             result.records_added += len(rows)
+
+    def _scan_antigravity(self, result: ScanResult, force: bool = False) -> None:
+        path_status = result.source_paths["antigravity"] = []
+        if self.antigravity_root is None:
+            return
+        from antigravity_source import discover_transcripts, parse_transcript
+
+        root = self.antigravity_root
+        item: Dict[str, Any] = {"path": str(root), "role": "brain"}
+        path_status.append(item)
+        try:
+            transcripts, dir_errors = discover_transcripts(root)
+        except FileNotFoundError:
+            required = self._antigravity_explicit
+            item["status"] = "missing" if required else "not_configured"
+            result.antigravity_source_errors += int(required)
+            result.antigravity_unavailable += 1
+            return
+        except NotADirectoryError:
+            item["status"] = "invalid"
+            result.antigravity_source_errors += 1
+            result.antigravity_unavailable += 1
+            return
+        except OSError:
+            item["status"] = "unreadable"
+            result.antigravity_source_errors += 1
+            result.antigravity_unavailable += 1
+            return
+
+        if dir_errors:
+            result.antigravity_source_errors += dir_errors
+
+        with self._lock:
+            existing = {
+                row["path"]: dict(row)
+                for row in self._connection.execute(
+                    "SELECT id, path, mtime_ns, size, record_count, timezone, parser_version "
+                    "FROM source_files WHERE usage_format='antigravity'"
+                ).fetchall()
+            }
+
+        staged_files = []
+        all_parent_links: Dict[str, str] = {}
+        total_records_seen = 0
+        for conv_id, tpath in transcripts:
+            result.files_seen += 1
+            path_str = str(tpath)
+            try:
+                st = tpath.stat()
+            except OSError:
+                result.antigravity_source_errors += 1
+                continue
+            prev = existing.get(path_str)
+            if (not force and prev is not None
+                    and prev["mtime_ns"] == st.st_mtime_ns
+                    and prev["size"] == st.st_size
+                    and prev["timezone"] == self.timezone_name
+                    and prev["parser_version"] == PARSER_SCHEMA_VERSION):
+                result.files_unchanged += 1
+                total_records_seen += int(prev["record_count"] or 0)
+                continue
+            try:
+                rows, p_err, links = parse_transcript(tpath, conv_id, self.timezone)
+            except OSError:
+                result.antigravity_source_errors += 1
+                continue
+            if p_err:
+                result.antigravity_source_errors += p_err
+            for child_id, parent_id in links.items():
+                all_parent_links.setdefault(child_id, parent_id)
+            total_records_seen += len(rows)
+            staged_files.append((path_str, st, conv_id, rows, p_err))
+
+        if all_parent_links:
+            for _, _, _, rows, _ in staged_files:
+                for row in rows:
+                    if row["parent_thread_key"] is None:
+                        parent_conv = all_parent_links.get(str(row["conversation_id"]).lower())
+                        if parent_conv and parent_conv.lower() != str(row["conversation_id"]).lower():
+                            parent_tid = f"antigravity:{parent_conv}"
+                            parent_tkey = hashlib.sha256(parent_tid.encode("utf-8")).hexdigest()
+                            row["parent_thread_id"] = parent_tid
+                            row["parent_thread_key"] = parent_tkey
+                            row["agent_role"] = "subagent"
+                            row["task_id"] = parent_tkey
+
+        if staged_files:
+            with self._lock:
+                self._batch_existing_rates = {}
+                self._batch_snapshot_rows = {}
+                try:
+                    self._connection.execute("BEGIN")
+                    _, cleanup_before = self._cleanup_meta_locked()
+                    cutoff_str = cleanup_before.isoformat() if cleanup_before else None
+                    affected: set[bytes] = set()
+                    all_keys: List[bytes] = []
+                    per_file_staged = []
+                    for path_str, st, conv_id, rows, p_err in staged_files:
+                        file_staged = []
+                        for row in rows:
+                            if cutoff_str and row["day"] < cutoff_str:
+                                continue
+                            key = hashlib.sha256(
+                                f"antigravity\0{row['conversation_id']}\0{row['step_index']}".encode("utf-8")
+                            ).digest()
+                            file_staged.append((key, row))
+                            all_keys.append(key)
+                        per_file_staged.append((path_str, st, rows, p_err, file_staged))
+                    self._prefetch_existing_rates(all_keys)
+                    for path_str, st, rows, p_err, file_staged in per_file_staged:
+                        self._connection.execute(
+                            """INSERT INTO source_files
+                               (path,mtime_ns,size,scanned_at,record_count,timezone,parser_version,usage_format)
+                               VALUES (?,?,?,?,?,?,?,'antigravity')
+                               ON CONFLICT(path) DO UPDATE SET
+                               mtime_ns=excluded.mtime_ns, size=excluded.size,
+                               scanned_at=excluded.scanned_at, record_count=excluded.record_count,
+                               timezone=excluded.timezone, parser_version=excluded.parser_version""",
+                            (
+                                path_str, st.st_mtime_ns, st.st_size, _now_iso(), len(file_staged),
+                                self.timezone_name, PARSER_SCHEMA_VERSION if not p_err else 0,
+                            ),
+                        )
+                        file_id = self._connection.execute(
+                            "SELECT id FROM source_files WHERE path=?", (path_str,)
+                        ).fetchone()[0]
+                        affected.update(self._detach_source(file_id, retire_missing=False))
+                        for key, row in file_staged:
+                            self._store_source(file_id, key, self._store_snapshot(key, row), row["source_line"])
+                            affected.add(key)
+                        self._connection.execute(
+                            """UPDATE source_files SET record_count=(
+                               SELECT COUNT(*) FROM history_sources WHERE file_id=?) WHERE id=?""",
+                            (file_id, file_id),
+                        )
+                        result.files_scanned += 1
+                        result.antigravity_rows_read += len(rows)
+                        result.records_added += len(file_staged)
+                    if affected:
+                        self._rebuild_logical_records(affected)
+                        self._collect_unused_snapshots()
+                        self._data_version += 1
+                    self._connection.commit()
+                except Exception:
+                    self._connection.rollback()
+                    self._clear_write_caches()
+                    raise
+                finally:
+                    self._batch_existing_rates = None
+                    self._batch_snapshot_rows = None
+
+        item.update(status="readable", files_seen=len(transcripts), records_seen=total_records_seen)
 
     def _prefetch_existing_rates(self, keys: Sequence[bytes]) -> None:
         if self._batch_existing_rates is None or not keys:
@@ -3727,7 +3902,7 @@ class DashboardDB:
                     result.records_added += len(changed)
                     result.records_skipped += len(parsed) - len(changed)
                 for path, previous in existing.items():
-                    if previous['usage_format'] == 'hermes':
+                    if previous['usage_format'] in ('hermes', 'antigravity'):
                         continue
                     if path not in seen and any(_is_within(Path(path), root) for root in complete_roots):
                         affected.update(self._detach_source(previous["id"]))
@@ -3801,9 +3976,9 @@ class DashboardDB:
     ) -> List[sqlite3.Row]:
         where: List[str] = []
         params: List[Any] = []
-        if source_kind not in (None, '', 'all', 'codex', 'hermes'):
-            raise ValueError('source_kind must be codex or hermes')
-        if source_kind in ('codex', 'hermes'):
+        if source_kind not in (None, '', 'all', *VALID_SOURCE_KINDS):
+            raise ValueError('source_kind must be codex, hermes, or antigravity')
+        if source_kind in VALID_SOURCE_KINDS:
             where.append('source_kind = ?')
             params.append(source_kind)
         if start_date is not None or end_date is not None:
@@ -3914,9 +4089,9 @@ class DashboardDB:
     ) -> Tuple[str, List[Any]]:
         where: List[str] = []
         params: List[Any] = []
-        if source_kind not in (None, '', 'all', 'codex', 'hermes'):
-            raise ValueError('source_kind must be codex or hermes')
-        if source_kind in ('codex', 'hermes'):
+        if source_kind not in (None, '', 'all', *VALID_SOURCE_KINDS):
+            raise ValueError('source_kind must be codex, hermes, or antigravity')
+        if source_kind in VALID_SOURCE_KINDS:
             where.append('source_kind = ?')
             params.append(source_kind)
         if start_date is not None or end_date is not None:
@@ -4108,7 +4283,7 @@ class DashboardDB:
                     # then enrich only the selected page rows with lookup joins.
                     base_where = []
                     base_params: List[Any] = []
-                    if source_kind in ('codex', 'hermes'):
+                    if source_kind in VALID_SOURCE_KINDS:
                         base_where.append("s.source_kind = ?")
                         base_params.append(source_kind)
                     if start_date is not None or end_date is not None:
@@ -4258,7 +4433,7 @@ class DashboardDB:
             task = grouped.get(task_key)
             if task is None:
                 task = grouped[task_key] = {
-                    'source_kind': sk, 'relationship_available': sk == 'codex',
+                    'source_kind': sk, 'relationship_available': sk in ('codex', 'antigravity'),
                     "task_id": str(task_id), "workspace": str(ws),
                     "summary": self._empty_metrics(), "agents": {},
                 }
@@ -4992,7 +5167,7 @@ class DashboardDB:
                     status = qres["pricing_status"]
                 targets = [summary]
                 tot_i = tot_tok or 0
-                if sk == 'codex':
+                if sk in ('codex', 'antigravity'):
                     request_sizes.append(tot_i)
                 elif sk == 'hermes':
                     excluded_request_count += weight
@@ -5057,7 +5232,7 @@ class DashboardDB:
                 quote = self._stored_quote(row, dashboard_rates=dashboard_rates)
                 sk = row['source_kind']
                 targets = [summary]
-                if sk == 'codex':
+                if sk in ('codex', 'antigravity'):
                     request_sizes.append(int(row['total_tokens'] or 0))
                 elif sk == 'hermes':
                     excluded_request_count += _request_weight(row)
@@ -5240,7 +5415,8 @@ class DashboardDB:
         uncertain = []
         summary_incomplete = today_incomplete = False
         candidates = rows if not range_start else (
-            self._fetch_rows(0, provider, workspace, model, source_kind='hermes') if source_kind != 'codex' else [])
+            self._fetch_rows(0, provider, workspace, model, source_kind='hermes')
+            if source_kind not in ('codex', 'antigravity') else [])
         for row in candidates:
             if not self._hermes_undated(row):
                 continue
@@ -5275,6 +5451,24 @@ class DashboardDB:
                 "end_date": previous_end.isoformat(),
             }
 
+        has_antigravity = any(
+            (r[13] if is_tuples else r["source_kind"]) == "antigravity"
+            for r in rows
+        )
+        if source_kind == 'hermes':
+            req_scope = 'not_applicable'
+            req_reason = '不适用：Hermes 聚合用量未提供请求边界、速度、TTFT、上下文窗口及父子代理关系。'
+        elif source_kind == 'codex':
+            req_scope = 'codex'
+            req_reason = ''
+        elif source_kind == 'antigravity':
+            req_scope = 'antigravity'
+            req_reason = 'Antigravity 提供单次请求用量与部分工具派发耗时估算，未提供 TTFT、轮次速度及上下文窗口。'
+        else:
+            req_scope = 'request_sources' if has_antigravity else 'codex_only'
+            req_reason = ('请求大小分布含 Codex 与 Antigravity；TTFT 与轮次速度仅含 Codex；Hermes 未提供'
+                          if has_antigravity else '仅含 Codex；Hermes 未提供')
+
         return {
             "generated_at": _now_iso(),
             "timezone": self.timezone_name,
@@ -5292,11 +5486,8 @@ class DashboardDB:
                 "model": selected_model,
             },
             "request_metrics": {
-                'scope': ('not_applicable' if source_kind == 'hermes'
-                          else 'codex_only' if source_kind != 'codex' else 'codex'),
-                'reason': ('不适用：Hermes 聚合用量未提供请求边界、速度、TTFT、上下文窗口及父子代理关系。'
-                           if source_kind == 'hermes'
-                           else '仅含 Codex；Hermes 未提供' if source_kind != 'codex' else ''),
+                'scope': req_scope,
+                'reason': req_reason,
                 'sample_request_count': n_sizes,
                 'excluded_request_count': excluded_request_count,
             },
@@ -5529,7 +5720,8 @@ class DashboardService:
                 scan_state = "error"
                 status = "degraded"
             elif any(self.last_scan.get(key, 0) for key in
-                     ("parse_errors", "incomplete_files", "unavailable_roots", "hermes_source_errors")):
+                     ("parse_errors", "incomplete_files", "unavailable_roots",
+                      "hermes_source_errors", "antigravity_source_errors")):
                 scan_state = "partial"
                 status = "degraded"
             elif self.last_success_at is None:
@@ -5570,18 +5762,24 @@ class DashboardService:
                                 "role": "archive" if database._codex_autodiscover and index == 1 else "sessions"}
                                for index, path in enumerate(database.roots)],
                      "hermes": ([{"path": str(database.hermes_db), "status": "pending", "role": "state_db"}]
-                                if database.hermes_db is not None else [])}
+                                if database.hermes_db is not None else []),
+                     "antigravity": ([{"path": str(database.antigravity_root), "status": "pending", "role": "brain"}]
+                                     if database.antigravity_root is not None else [])}
         with database._lock:
             counts = dict(database._connection.execute("""SELECT s.source_kind, COUNT(*)
                 FROM history_requests r JOIN history_snapshots s ON s.id=r.snapshot_id GROUP BY s.source_kind"""))
         sources = []
-        for kind in ("codex", "hermes"):
+        for kind in ("codex", "hermes", "antigravity"):
             entries = paths.get(kind, [])
             count = int(counts.get(kind, 0))
             readable = any(entry["status"] == "readable" or entry.get("files_seen", 0) for entry in entries)
             issues = any(entry["status"] in {"invalid", "unreadable", "missing"} for entry in entries)
-            errors = (sum(scan.get(key, 0) for key in ("parse_errors", "incomplete_files", "unavailable_roots"))
-                      if kind == "codex" else scan.get("hermes_source_errors", 0))
+            if kind == "codex":
+                errors = sum(scan.get(key, 0) for key in ("parse_errors", "incomplete_files", "unavailable_roots"))
+            elif kind == "hermes":
+                errors = scan.get("hermes_source_errors", 0)
+            else:
+                errors = scan.get("antigravity_source_errors", 0)
             if issues or errors:
                 status = "partial" if readable else "error"
             elif readable:
@@ -6122,6 +6320,7 @@ def create_server(service: DashboardService, host: str = "127.0.0.1", port: int 
 def _common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite cache file")
     parser.add_argument("--hermes-db", type=Path, help="Hermes state.db (read only)")
+    parser.add_argument("--antigravity-root", type=Path, help="Antigravity brain directory (read only)")
     parser.add_argument("--root", type=Path, action="append", help="Codex session root; may be repeated")
     parser.add_argument("--providers", type=Path, default=None, help="provider aliases JSON")
     parser.add_argument("--timezone", default=None, help="IANA timezone, default: system local timezone")
@@ -6129,10 +6328,13 @@ def _common_options(parser: argparse.ArgumentParser) -> None:
 
 def _database_from_args(args: argparse.Namespace) -> DashboardDB:
     roots = args.root if args.root else None
+    from antigravity_source import resolve_antigravity_root
     from hermes_source import resolve_hermes_paths
     return DashboardDB(args.db, roots=roots, providers_path=args.providers, timezone_name=args.timezone,
                        hermes_db=resolve_hermes_paths(args.hermes_db)[0],
-                       hermes_explicit=args.hermes_db is not None or bool(os.environ.get("HERMES_HOME")))
+                       hermes_explicit=args.hermes_db is not None or bool(os.environ.get("HERMES_HOME")),
+                       antigravity_root=resolve_antigravity_root(args.antigravity_root),
+                       antigravity_explicit=args.antigravity_root is not None or bool(os.environ.get("ANTIGRAVITY_HOME")))
 
 
 def _print_json(value: Any) -> None:
@@ -6172,7 +6374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     export_parser.add_argument("--output", type=Path)
     export_parser.add_argument("--cost-mode", choices=("before", "after"), default="after")
     for filter_parser in (summary_parser, export_parser):
-        filter_parser.add_argument("--source-kind", choices=("all", "codex", "hermes"))
+        filter_parser.add_argument("--source-kind", choices=("all", "codex", "hermes", "antigravity"))
         filter_parser.add_argument("--model")
         filter_parser.add_argument("--start-date")
         filter_parser.add_argument("--end-date")

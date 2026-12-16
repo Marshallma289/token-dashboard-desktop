@@ -47,7 +47,7 @@ a = Analysis(
     binaries=[],
     datas=[('web', 'web'), ('VERSION', '.'), ('build-info.json', '.'), ('LICENSE', '.'), ('THIRD_PARTY_NOTICES.md', '.'),
            ('assets/codex-token-skill-manager', 'assets/codex-token-skill-manager')],
-    hiddenimports=['webview', *platform_imports, 'hermes_source', 'skills_service', *skills_server_modules],
+    hiddenimports=['webview', *platform_imports, 'hermes_source', 'antigravity_source', 'skills_service', *skills_server_modules],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

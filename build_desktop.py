@@ -28,7 +28,7 @@ ROOT_FILES = {
 SOURCE_TREES = ("tests", "web", "assets", ".github/workflows")
 EXCLUDED_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "release", "dist", "build", "work", "outputs"}
 RUNTIME_FILES = (
-    "backend.py", "hermes_source.py", "desktop.py", "pricing.py", "VERSION", "requirements-desktop.txt",
+    "backend.py", "hermes_source.py", "antigravity_source.py", "desktop.py", "pricing.py", "VERSION", "requirements-desktop.txt",
     "updater.py", "update_helpers.py", "skills_service.py", "skills_core.py", "skills_sources.py", "skills_backup.py",
     "skills_github.py", "skills_autosync.py", "skills_upstream.py", "skills_translation.py",
 )
@@ -193,7 +193,9 @@ def build(output_dir: Path, *, skip_tests: bool = False) -> tuple[Path, Path]:
     test_env["USERPROFILE"] = test_env["HOME"]
     test_env["CODEX_HOME"] = str(build_root / "test-codex-home")
     test_env["HERMES_HOME"] = str(build_root / "test-hermes-home")
-    for name in ("HOME", "LOCALAPPDATA", "CODEX_HOME", "HERMES_HOME"):
+    test_env["ANTIGRAVITY_HOME"] = str(build_root / "test-antigravity-home")
+    test_env["ANTIGRAVITY_SKILLS_HOME"] = str(build_root / "test-antigravity-skills")
+    for name in ("HOME", "LOCALAPPDATA", "CODEX_HOME", "HERMES_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_SKILLS_HOME"):
         Path(test_env[name]).mkdir(parents=True, exist_ok=True)
     for name in ("sessions", "archived_sessions"):
         (Path(test_env["CODEX_HOME"]) / name).mkdir(parents=True, exist_ok=True)

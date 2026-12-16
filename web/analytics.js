@@ -768,6 +768,9 @@
       const value = breakdown[key];
       if (value !== undefined && value !== null && Number.isFinite(Number(value))) rows.push([`折扣前费用拆分 · ${label}`, currencyExact(value)]);
     });
+    if (request.source_kind === 'antigravity') {
+      rows.unshift(['记录类型', 'Antigravity 单次模型请求'], ['费用说明', rateSnapshot.note]);
+    }
     if (request.source_kind === 'hermes') {
       const origin = rateSnapshot.cost_origin;
       rows.unshift(['记录类型', `Hermes 聚合记录（${number(request.api_call_count)} 次 API 调用）`],
@@ -789,6 +792,10 @@
   function renderContextWindow(request) {
     if (request.source_kind === 'hermes') {
       $('#requestContextWindow').innerHTML = '<p class="panel-description">不适用：Hermes 聚合用量未提供请求上下文窗口。</p>';
+      return;
+    }
+    if (request.source_kind === 'antigravity' && get(request, 'context_window_tokens') == null) {
+      $('#requestContextWindow').innerHTML = '<p class="panel-description">未知：Antigravity 日志未记录模型上下文窗口容量。</p>';
       return;
     }
     const capacityRaw = get(request, 'context_window_tokens');
@@ -878,15 +885,28 @@
       pending: '未扫描', readable: '可读', optional_missing: '尚无归档（正常）',
       not_configured: '尚不存在', missing: '路径不存在', unreadable: '无法读取', invalid: '格式或路径类型不符'
     };
-    const roles = { sessions: '会话日志', archive: '归档日志', state_db: '主数据库', profile: '配置数据库' };
-    return sources.filter(source => ['codex', 'hermes'].includes(source.kind)).map(source => {
+    const roles = { sessions: '会话日志', archive: '归档日志', state_db: '主数据库', profile: '配置数据库', brain: '会话日志目录' };
+    return sources.filter(source => ['codex', 'hermes', 'antigravity'].includes(source.kind)).map(source => {
       const codex = source.kind === 'codex';
-      const title = codex ? 'Codex' : 'Hermes';
+      const antigravity = source.kind === 'antigravity';
+      const title = codex ? 'Codex' : antigravity ? 'Antigravity' : 'Hermes';
       const paths = Array.isArray(source.paths) ? source.paths : [];
       const missingUsage = codex && ['not_configured', 'empty'].includes(source.status);
-      const hint = missingUsage ? '请核对 CODEX_HOME，并在本机 Codex 里完成一次会保存会话的请求，再刷新诊断。' : statusHints[source.status];
-      const locationHint = codex ? '非默认位置请核对启动环境的 CODEX_HOME。' : '非默认位置请核对 HERMES_HOME，或用 --hermes-db 指定数据库。';
-      const scope = codex ? '<p class="analytics-muted">看板只统计这些目录里的 Token 用量事件。ChatGPT 派发的任务即使在本机执行，缺少这类事件时，用量仍未知。</p>' : '';
+      const hint = missingUsage
+        ? '请核对 CODEX_HOME，并在本机 Codex 里完成一次会保存会话的请求，再刷新诊断。'
+        : antigravity && ['not_configured', 'empty'].includes(source.status)
+          ? '请核对 ANTIGRAVITY_HOME（默认 ~/.gemini/antigravity/brain），并在 Antigravity 中完成一次对话后刷新诊断。'
+          : statusHints[source.status];
+      const locationHint = codex
+        ? '非默认位置请核对启动环境的 CODEX_HOME。'
+        : antigravity
+          ? '非默认位置请核对 ANTIGRAVITY_HOME，或用 --antigravity-root 指定目录。'
+          : '非默认位置请核对 HERMES_HOME，或用 --hermes-db 指定数据库。';
+      const scope = codex
+        ? '<p class="analytics-muted">看板只统计这些目录里的 Token 用量事件。ChatGPT 派发的任务即使在本机执行，缺少这类事件时，用量仍未知。</p>'
+        : antigravity
+          ? '<p class="analytics-muted">读取本机 Antigravity 的 brain/*/.system_generated/logs/transcript.jsonl 单次模型请求记录；费用按公开 PAYG 参考价估算，可在“价格规则”自定义覆盖。</p>'
+          : '';
       const rows = paths.map(item => {
         const count = item.records_seen !== undefined ? ` · ${knownNumber(item.records_seen)} 条源记录`
           : item.files_seen !== undefined ? ` · ${knownNumber(item.files_seen)} 个 JSONL` : '';
@@ -912,7 +932,7 @@
     const lastStarted = get(lastScan, 'started_at', 'startedAt', 'at', 'finished_at', 'completed_at');
     const duration = get(scan, 'last_duration_ms', 'duration_ms') ?? get(lastScan, 'duration_ms', 'duration_ms_total');
     const explicitExceptions = get(scan, 'exception_count', 'error_count') ?? get(lastScan, 'exception_count', 'error_count', 'failed_files');
-    const exceptionCount = explicitExceptions !== undefined ? explicitExceptions : ['parse_errors', 'incomplete_files', 'unavailable_roots', 'hermes_source_errors'].reduce((sum, key) => sum + numeric(get(lastScan, key)), 0);
+    const exceptionCount = explicitExceptions !== undefined ? explicitExceptions : ['parse_errors', 'incomplete_files', 'unavailable_roots', 'hermes_source_errors', 'antigravity_source_errors'].reduce((sum, key) => sum + numeric(get(lastScan, key)), 0);
     $('#diagnosticsFacts').innerHTML = [
       ['扫描状态', scanStateLabel(scanState || (error ? 'error' : ''))],
       ['最近扫描', lastStarted ? timestamp(lastStarted) : '—'],

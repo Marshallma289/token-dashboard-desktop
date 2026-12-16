@@ -18,7 +18,7 @@ import tempfile
 from uuid import uuid4
 
 
-AGENTS = ('codex', 'hermes')
+AGENTS = ('codex', 'hermes', 'antigravity')
 EXTERNAL = 'external:'
 MAX_DOC = 2 * 1024 * 1024
 _DEVICE = re.compile(r'^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])$', re.I)
@@ -320,7 +320,7 @@ class SkillLibrary:
     """
 
     def __init__(self, data_dir, agent):
-        require(agent in AGENTS, 'invalid_agent', 'Agent must be codex or hermes')
+        require(agent in AGENTS, 'invalid_agent', 'Agent must be codex, hermes, or antigravity')
         self.data_dir = absolute(data_dir)
         self.agent = agent
         self._base = self.data_dir / 'skills-library'
@@ -332,7 +332,22 @@ class SkillLibrary:
 
     @staticmethod
     def _default(agent):
+        if agent == 'antigravity':
+            custom = os.environ.get('ANTIGRAVITY_SKILLS_HOME')
+            if custom:
+                return absolute(custom)
+            config_home = os.environ.get('GEMINI_CONFIG_HOME')
+            if config_home:
+                return absolute(config_home) / 'skills'
+            return absolute(Path.home() / '.gemini' / 'config') / 'skills'
         return absolute(os.environ.get(f'{agent.upper()}_HOME') or Path.home() / f'.{agent}') / 'skills'
+
+    @staticmethod
+    def _default_home_skills(agent):
+        home = absolute(Path.home())
+        if agent == 'antigravity':
+            return home / '.gemini' / 'config' / 'skills'
+        return home / f'.{agent}' / 'skills'
 
     @contextmanager
     def _locked(self, write=False):
@@ -355,16 +370,21 @@ class SkillLibrary:
             data = json.loads(original) if row else None
             if data is None:
                 data = {'library_id': str(uuid4()), 'root': None, 'skills': {}, 'presets': {}}
-            other = next(agent for agent in AGENTS if agent != self.agent)
-            peer = conn.execute('SELECT data FROM agent_state WHERE agent=?', (other,)).fetchone()
-            peer_data = json.loads(peer[0]) if peer else None
-            peer_root = None if not peer_data else peer_data['root'] or next((
-                rec['deploy']['root'] for rec in peer_data['skills'].values() if rec['deploy']), None)
+            peer_roots = []
+            for other in AGENTS:
+                if other == self.agent:
+                    continue
+                peer = conn.execute('SELECT data FROM agent_state WHERE agent=?', (other,)).fetchone()
+                peer_data = json.loads(peer[0]) if peer else None
+                peer_root = None if not peer_data else peer_data['root'] or next((
+                    rec['deploy']['root'] for rec in peer_data['skills'].values() if rec['deploy']), None)
+                if peer_root:
+                    peer_roots.append(peer_root)
             if write:
                 require(info(self._marker) is None, 'recovery_required',
                         f'An interrupted file transaction needs inspection: {self._marker}')
             try:
-                yield data, peer_root, txn
+                yield data, peer_roots, txn
                 updated = encode(data)
                 if updated != original:
                     conn.execute('INSERT OR REPLACE INTO agent_state VALUES (?, ?)', (self.agent, updated))
@@ -382,17 +402,22 @@ class SkillLibrary:
         with self._locked() as (data, _, _txn):
             return data['library_id']
 
-    def _root(self, data, peer_root):
+    def _root(self, data, peer_roots):
         deployed = next((rec['deploy']['root'] for rec in data['skills'].values() if rec['deploy']), None)
-        return self._checked_root(data['root'] or deployed or self._default(self.agent), peer_root)
+        return self._checked_root(data['root'] or deployed or self._default(self.agent), peer_roots)
 
-    def _checked_root(self, value, peer_root):
+    def _checked_root(self, value, peer_roots):
         root = absolute(value)
         home = absolute(Path.home())
-        other = next(agent for agent in AGENTS if agent != self.agent)
-        forbidden = [self._base, self._default(other), home / f'.{other}' / 'skills']
-        if peer_root:
-            forbidden.append(absolute(peer_root))
+        others = [agent for agent in AGENTS if agent != self.agent]
+        forbidden = [
+            self._base,
+            *(self._default(other) for other in others),
+            *(self._default_home_skills(other) for other in others),
+        ]
+        for peer_root in peer_roots or ():
+            if peer_root:
+                forbidden.append(absolute(peer_root))
         require(root != Path(root.anchor) and not inside(home, root)
                 and not any(overlap(root, path) for path in forbidden)
                 and not any(inside(self._default(agent).parent, root) for agent in AGENTS),
@@ -407,12 +432,17 @@ class SkillLibrary:
         plain(root, missing=True)
         return root
 
-    def _input(self, value, peer_root):
+    def _input(self, value, peer_roots):
         path = absolute(value)
-        other = next(agent for agent in AGENTS if agent != self.agent)
-        blocked = [self._base, self._default(other), absolute(Path.home()) / f'.{other}' / 'skills']
-        if peer_root:
-            blocked.append(absolute(peer_root))
+        others = [agent for agent in AGENTS if agent != self.agent]
+        blocked = [
+            self._base,
+            *(self._default(other) for other in others),
+            *(self._default_home_skills(other) for other in others),
+        ]
+        for peer_root in peer_roots or ():
+            if peer_root:
+                blocked.append(absolute(peer_root))
         require(not any(overlap(path, root) for root in blocked), 'unsafe_path',
                 f'Input overlaps a private library or another agent: {path}')
         plain(path)

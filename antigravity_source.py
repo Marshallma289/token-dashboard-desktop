@@ -136,7 +136,8 @@ def _workspace_label(value: Any) -> Optional[str]:
         return None
     if text in ('/', '\\'):
         return text
-    name = Path(text.rstrip('/\\')).name
+    normalized = text.replace('\\', '/').rstrip('/')
+    name = normalized.rsplit('/', 1)[-1]
     return name or text
 
 

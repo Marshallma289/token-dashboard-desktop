@@ -194,7 +194,7 @@ def build(output_dir: Path, *, skip_tests: bool = False) -> tuple[Path, Path]:
     test_env["CODEX_HOME"] = str(build_root / "test-codex-home")
     test_env["HERMES_HOME"] = str(build_root / "test-hermes-home")
     test_env["ANTIGRAVITY_HOME"] = str(build_root / "test-antigravity-home")
-    test_env["ANTIGRAVITY_SKILLS_HOME"] = str(build_root / "test-antigravity-skills")
+    test_env["ANTIGRAVITY_SKILLS_HOME"] = str(build_root / "test-antigravity-home" / "skills")
     for name in ("HOME", "LOCALAPPDATA", "CODEX_HOME", "HERMES_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_SKILLS_HOME"):
         Path(test_env[name]).mkdir(parents=True, exist_ok=True)
     for name in ("sessions", "archived_sessions"):

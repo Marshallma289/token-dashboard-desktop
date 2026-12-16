@@ -25,7 +25,11 @@ class FakeClock:
 
 class FakeBackup:
     def __init__(self):
-        self.libraries = {'codex': ['connected-codex', 'a', False], 'hermes': [None, None, False]}
+        self.libraries = {
+            'codex': ['connected-codex', 'a', False],
+            'hermes': [None, None, False],
+            'antigravity': [None, None, False],
+        }
         self.observations, self.transfers = [], []
         self.results = deque()
         self.started, self.release = Event(), Event()

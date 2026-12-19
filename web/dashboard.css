@@ -642,32 +642,53 @@ body[data-theme="dark"] .trend-trace { filter: drop-shadow(0 2px 4px rgb(117 207
 .cache-track i, .context-track i { display: block; height: 100%; background: var(--data-cache); }
 .cache-scale { display: flex; justify-content: space-between; gap: 8px; margin: 8px 0 0; color: var(--text-soft); font-size: 12px; }
 #cacheMetrics { padding-top: 18px; border-top: 1px solid var(--border); }
-.model-compare-heading, .model-stat { display: grid; grid-template-columns: minmax(160px, 1.2fr) minmax(160px, 1.5fr) minmax(60px, .45fr) minmax(130px, .7fr); gap: 12px 24px; align-items: center; }
-.model-compare-heading { margin-top: 24px; padding: 0 0 12px; color: var(--text-muted); font-size: 12px; }
-.model-compare-heading span:nth-child(n+3) { text-align: right; }
-.model-totals, .layout-module .model-totals { display: block; max-height: none; overflow: visible; }
-.model-stat, body[data-theme="dark"] .model-stat { padding: 18px 0; background: transparent; border: 0; border-top: 1px solid var(--border); border-radius: 0; box-shadow: none; }
-.model-stat:hover, body[data-theme="dark"] .model-stat:hover { transform: none; box-shadow: none; background: transparent; }
-.model-stat-heading { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 5px 8px; }
-.model-stat-heading strong { width: 100%; font-size: 14px; overflow-wrap: anywhere; }
-.model-stat-heading .model-stat-meta { width: 100%; font-size: 12px; }
-.model-stat-value { display: flex; justify-content: space-between; gap: 12px; margin: 0 0 8px; font-size: 20px; font-weight: 650; }
-.model-stat-value small { color: var(--text-soft); font-size: 12px; align-self: center; }
-.model-stat-bar { height: 6px; margin: 0; background: var(--surface-muted); border-radius: 2px; }
-.model-stat-bar i { border-radius: 2px; }
-.model-stat-requests, .model-stat-cost { text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; }
-.model-stat-speed { grid-column: 2 / -1; margin-top: -5px; color: var(--text-muted); font-size: 12px; }
-.mobile-column-label { display: none; }
 .model-totals-panel { container-type: inline-size; }
-@container (max-width: 680px) {
-  .model-compare-heading { display: none; }
-  .model-stat { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 16px; }
-  .model-stat-heading, .model-stat-volume, .model-stat-speed { grid-column: 1 / -1; }
-  .model-stat-heading strong { width: auto; }
-  .model-stat-requests, .model-stat-cost { text-align: left; }
-  .mobile-column-label { display: block; margin-bottom: 2px; color: var(--text-muted); font-size: 12px; }
-  .model-stat-speed { margin-top: 0; }
+.layout-module .model-totals {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 16px;
+  max-height: none;
+  overflow: visible;
+  padding: 0;
 }
+.model-totals > :only-child { grid-column: 1 / -1; }
+@container (min-width: 612px) {
+  .layout-module .model-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (min-width: 924px) {
+  /* Keep two or four results balanced across two columns. */
+  .model-totals:has(> :nth-child(3)):not(:has(> :nth-child(4):last-child)) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.model-stat, body[data-theme="dark"] .model-stat {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: none;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.model-stat:hover, body[data-theme="dark"] .model-stat:hover { transform: none; box-shadow: none; }
+.model-stat-heading, .model-stat-volume, .model-stat-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.model-stat-heading strong { font-size: 14px; }
+.model-stat-heading .provider-pill { max-width: 100%; white-space: normal; }
+.model-stat-volume { margin: 8px 0 6px; }
+.model-stat-value { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin: 0; font-size: 20px; font-weight: 650; }
+.model-stat-value small { color: var(--text-soft); font-size: 12px; letter-spacing: normal; }
+.model-stat-bar { height: 5px; margin: 0 0 9px; background: var(--surface-muted); }
+.model-stat-cost { font-size: 13px; font-weight: 600; }
+.model-stat-meta, .model-stat-speed { font-size: 12px; line-height: 1.55; }
+.model-stat-speed { margin-top: 3px; color: var(--text-muted); }
 .provider-pill { font-size: 11px; font-weight: 500; }
 .table-wrap, body[data-theme="dark"] .table-wrap { border: 1px solid var(--border); border-radius: 8px; box-shadow: none; }
 th, body[data-theme="dark"] th { padding: 13px 14px; color: var(--text-soft); background: var(--surface-alt); font-size: 13px; font-weight: 650; }
@@ -721,7 +742,6 @@ body[data-theme="dark"] :is(.update-dialog, .data-settings-dialog, .analytics-di
 #sessionsTable { min-width: 800px; }
 .chart-host [data-tooltip]:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
 @media (max-width: 1100px) {
-  .model-compare-heading, .model-stat { grid-template-columns: minmax(140px, 1fr) minmax(120px, 1fr) minmax(50px, .4fr) minmax(90px, .6fr); gap: 12px; }
   .panel { padding: 20px; }
 }
 @media (max-width: 1180px) {
@@ -771,13 +791,6 @@ body[data-theme="dark"] :is(.update-dialog, .data-settings-dialog, .analytics-di
   .advanced-dates .custom-range-group, .advanced-selects > label:nth-child(2) { grid-column: 1 / -1; }
   .panel-heading { flex-wrap: wrap; }
   .panel-meta { max-width: 100%; text-align: left; }
-  .model-compare-heading { display: none; }
-  .model-stat { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 16px; }
-  .model-stat-heading, .model-stat-volume, .model-stat-speed { grid-column: 1 / -1; }
-  .model-stat-heading strong { width: auto; }
-  .model-stat-requests, .model-stat-cost { text-align: left; }
-  .mobile-column-label { display: block; margin-bottom: 2px; color: var(--text-muted); font-size: 12px; }
-  .model-stat-speed { margin-top: 0; }
   .icon-button, .reset-button, .export-button, .pagination-button, .inline-select select,
   .select-group select, .date-range-fields input, .app-subtab, .segmented-control button,
   .pricing-form :is(input, select, textarea) { min-height: 44px; }

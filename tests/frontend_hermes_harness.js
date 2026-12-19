@@ -56,6 +56,9 @@ if (process.argv.includes('--semantics')) {
     provider_label:'Hermes 自定义供应商', input_tokens:1000,output_tokens:200,total_tokens:1200,request_count:7}],
     request_metrics:{scope:'not_applicable',reason:'Hermes 未提供'}});
   assert.match(env.node('#modelTotals').innerHTML, /轮次平均输出速度 不适用/);
+  assert.match(env.node('#modelTotals').innerHTML, /<span>请求 7<\/span>/);
+  assert.match(env.node('#modelTotals').innerHTML, /<small>Token<\/small>/);
+  assert.match(env.node('#modelTotals').innerHTML, /Hermes 未提供请求边界<\/div>/);
   assert.doesNotMatch(env.node('#modelTotals').innerHTML, /0 个完整轮次样本/);
   assert.equal(require(path.join(root, 'web/cache-metrics.js')).calculateRate({cachedTokens:2000,inputTokens:1000}), null,
     'incompatible source counts must not produce a cache percentage above 100%');

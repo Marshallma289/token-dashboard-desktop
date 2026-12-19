@@ -1166,12 +1166,31 @@
     renderDailyTable(data);
     const models = summarizeRows(rowsForView(data.dailyModelUsage));
     const total = models.reduce((sum, row) => sum + row.total, 0);
-    $('#modelTotals').innerHTML = models.length ? models.map((row, index) => {
-      const costLabel = pricingStatus.label(row.pricingStatus, `预估 ${formatCurrency(row.cost)}`);
+    $('#modelTotals').innerHTML = models.length ? models.map(row => {
+      const costLabel = pricingStatus.label(row.pricingStatus, formatCurrency(row.cost));
       const share = total ? row.total / total : 0;
       const noTurnSpeed = row.sourceKind === 'hermes' || row.sourceKind === 'antigravity';
       const speedReason = row.sourceKind === 'hermes' ? 'Hermes 未提供请求边界' : row.sourceKind === 'antigravity' ? 'Antigravity 未提供轮次边界' : `${formatNumber(row.speedSampleCount)} 个完整轮次`;
-      return `<article class="model-stat"><div class="model-stat-heading"><strong>${htmlEscape(row.model)}</strong><span class="provider-pill">${htmlEscape(row.provider)}</span><span class="model-stat-meta">输入 ${formatCompact(row.input)} · 输出 ${formatCompact(row.output)}</span></div><div class="model-stat-volume"><div class="model-stat-value" title="${formatNumber(row.total)} Token">${formatCompact(row.total)} <small>${formatPercent(share)}</small></div><div class="model-stat-bar" aria-hidden="true"><i style="width:${share * 100}%;background:${modelColor(modelKey(row))}"></i></div></div><div class="model-stat-requests"><span class="mobile-column-label">请求</span>${formatNumber(row.requests)}</div><div class="model-stat-cost"><span class="mobile-column-label">预估费用</span>${htmlEscape(costLabel)}</div><div class="model-stat-speed">轮次平均输出速度 ${htmlEscape(noTurnSpeed ? '不适用' : formatSpeed(row))} · ${speedReason}</div></article>`;
+      const speed = noTurnSpeed ? '不适用' : formatSpeed(row);
+      const speedSummary = noTurnSpeed ? speedReason : row.speedSampleCount ? `轮次均速 ${speed} · ${speedReason}` : '暂无完整轮次';
+      return `<article class="model-stat">
+        <div class="model-stat-heading">
+          <strong>${htmlEscape(row.model)}</strong>
+          <span class="provider-pill">${htmlEscape(row.provider)}</span>
+        </div>
+        <div class="model-stat-volume">
+          <div class="model-stat-value" title="${formatNumber(row.total)} Token">
+            <span>${formatCompact(row.total)} <small>Token</small></span>
+            <small>${formatPercent(share)}</small>
+          </div>
+          <span class="model-stat-cost">${htmlEscape(costLabel)}</span>
+        </div>
+        <div class="model-stat-bar" aria-hidden="true"><i style="width:${share * 100}%;background:${modelColor(modelKey(row))}"></i></div>
+        <div class="model-stat-meta">
+          <span>输入 ${formatCompact(row.input)}</span><span>输出 ${formatCompact(row.output)}</span><span>请求 ${formatNumber(row.requests)}</span>
+        </div>
+        <div class="model-stat-speed" title="轮次平均输出速度 ${htmlEscape(speed)} · ${speedReason}">${htmlEscape(speedSummary)}</div>
+      </article>`;
     }).join('') : '<div class="empty-state">暂无模型用量</div>';
     enhanceChartTooltips();
     window.dispatchEvent(new CustomEvent('codex-dashboard:render', { detail: { data, state: dashboardSnapshot(), refreshQueries: Boolean(options.refreshQueries) } }));

@@ -996,6 +996,7 @@ html { scrollbar-color: var(--border-strong) transparent; }
 .shared-track::before { content: ""; background: white; width: 12px; height: 12px; border-radius: 50%; }
 .shared-cell[aria-checked="true"] .shared-track { background: var(--accent); justify-content: flex-end; }
 .shared-cell:disabled { border-color: transparent; color: var(--text-muted); opacity: 1; }
+.shared-cell[aria-checked="false"]:not(:hover) { border-color: transparent; }
 .shared-cell svg { width: 15px; }
 .shared-field { padding: 12px 0; border-top: 1px solid var(--border); }
 .shared-field > span { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }

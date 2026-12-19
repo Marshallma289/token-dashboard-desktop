@@ -364,7 +364,7 @@ async function main() {
     });
     const translate = ws.getByRole('switch', { name: '自动翻译' });
     const upstream = ws.getByRole('switch', { name: '自动更新' });
-    await wait(ws.getByText('每天首次启动看板时检查上游，更新未修改的受管技能。'));
+    await wait(ws.getByText('每天首次启动时更新未修改的受管技能。'));
     await translate.click();
     await dialog.getByRole('button', { name: '确认开启' }).click();
     await dialog.waitFor({ state: 'hidden' });

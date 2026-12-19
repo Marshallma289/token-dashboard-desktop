@@ -253,6 +253,8 @@
   }
   function presets(ws) {
     const choices = ws.data.presets;
+    if (!choices.length) return ws.data.skills.some(skill => !isExternal(skill))
+      ? `<div class="skills-presets">${btn('新建预设', 'preset-save', { glyph: 'plus', disabled: !!ws.busy })}</div>` : '';
     const selected = choices.find(item => presetName(item) === ws.preset);
     const members = list(selected?.ids).map(id => selectedSkill(ws, id)).filter(Boolean);
     const busy = !!ws.busy;
@@ -266,7 +268,7 @@
 
   function sharedToolbar(ws) {
     const sources = list(ws.data.sources);
-    return `<div class="shared-guide"><span>点击开关直接启停。更新和回滚同步到所有已启用的工具。Antigravity 始终使用副本。</span>
+    return `<div class="shared-guide"><span>更新和回滚同步至已启用的工具。Antigravity 仅复制。</span>
       ${btn('迁移 CC Switch', 'shared-migrate', { disabled: !!ws.busy })}
       <div class="skills-actions">${sources.map((s, i) => btn(`从 ${agents[s.name] || s.name} 导入`, 'shared-source', { value: String(i), title: s.path, glyph: 'download' })).join('')}${ws.data.discovered?.length ? btn('发现本机技能 · ' + ws.data.discovered.length, 'shared-discover') : ''}${btn('查看目录', 'shared-paths')}</div></div>`;
   }
@@ -292,8 +294,9 @@
         const cell = skill.targets[agent];
         const label = cellNames[cell.status];
         const locked = !canChange(cell) || skill.modified;
+        const caption = ({ off: '', link: '链接', copy: '副本' })[cell.status] ?? label;
         return `<td><button type="button" class="shared-cell" data-skill-action="shared-toggle" data-value="${esc(id)}" data-target="${agent}"
-          aria-label="${esc(title)} · ${targetNames[agent]} · ${label}" title="${esc(cell.path)}" ${locked ? '' : `role="switch" aria-checked="${activeCell(cell)}"`} ${locked || ws.busy ? 'disabled' : ''}>${locked ? '' : '<span class="shared-track" aria-hidden="true"></span>'}${label}</button></td>`;
+          aria-label="${esc(title)} · ${targetNames[agent]} · ${label}" title="${label} · ${esc(cell.path)}" ${locked ? '' : `role="switch" aria-checked="${activeCell(cell)}"`} ${locked || ws.busy ? 'disabled' : ''}>${locked ? '' : '<span class="shared-track" aria-hidden="true"></span>'}${locked ? label : caption}</button></td>`;
       }).join('');
       return `<tr><th scope="row"><div class="shared-name"><input type="checkbox" data-skill-selection="${esc(id)}" aria-label="选择 ${esc(title)}" ${ws.selection.has(id) ? 'checked' : ''}>
         <div><button type="button" class="skills-title-btn" data-skill-action="detail" data-value="${esc(id)}" title="${esc(skill.description)}">${esc(title)}</button>
@@ -335,7 +338,7 @@
 
   function migrateCC(ws) {
     const source = ws.data.sources.find(s => s.name.startsWith('CC Switch')) || ws.data.sources.find(s => s.name === '.agents');
-    showModal('迁移 CC Switch', `<p>选择 CC Switch 的 skills 文件夹。预览会核对 GitHub 来源、工具开关和现有文件。</p>
+    showModal('迁移 CC Switch', `<p>选择 skills 目录，预览来源、启用状态和文件差异。</p>
       ${field('技能目录', 'path', { value: source?.path, required: true })}
       ${importPicker('local') ? btn('选择文件夹', 'import-browse', { value: 'local' }) : ''}`, {
       label: '预览迁移', submit: async form => {
@@ -350,7 +353,7 @@
         const skipped = plan.skipped.map(item => `<li>${esc(item.id)} · ${esc(reasons[item.reason] || '无法验证文件或目录')}</li>`);
         const count = plan.ready.reduce((n, r) => n + Object.keys(r.targets).length, 0);
         showModal('确认迁移', `<p>${plan.ready.length} 项技能 · ${count} 处安装 · 跳过 ${skipped.length} 项</p>
-          <p>${esc(plan.folder)}</p><p>请先退出 CC Switch。看板会先备份文件与安装关系，再替换链接、接管相同副本。原库和数据库保留，之后请勿再用 CC Switch 同步这些技能，以免覆盖部署。</p>
+          <p>${esc(plan.folder)}</p><p>先退出 CC Switch。备份文件和安装关系后，将替换链接、接管相同副本，保留原库和数据库。请勿再用 CC Switch 同步，以免覆盖。</p>
           ${skipped.length ? `<details open><summary>保留原状</summary><ul>${skipped.join('')}</ul></details>` : ''}
           <ul class="skills-records">${rows.join('')}</ul>`, !rows.length ? {} : {
           label: '备份并接管', submit: async () => {
@@ -388,7 +391,7 @@
         } catch (error) { blocks.push(`<p>${esc(id)} · ${esc(error.message)}</p>`); }
       }
       if (!stillOpen()) return;
-      showModal('批量更新', '<p>逐项应用勾选的版本，并同步到启用的工具。单项失败时保留其原版本，继续处理其他项。</p>' + blocks.join(''), !tickets.length ? {} : {
+      showModal('批量更新', '<p>更新后同步至已启用的工具。失败项保留原版本，不影响其他项。</p>' + blocks.join(''), !tickets.length ? {} : {
         label: '更新勾选项', submit: async form => {
           const ids = form.getAll('ids');
           if (!ids.length) throw new Error('请选择要更新的技能。');
@@ -422,7 +425,7 @@
     }).join('');
     const heading = batch ? `批量管理 ${items.length} 项技能` : `管理 ${nameOf(items[0])}`;
     showModal(heading, `${batch ? `<details><summary>查看选中技能</summary><p>${items.map(s => esc(nameOf(s))).join('、')}</p></details>` : ''}
-      <p>自动启用优先创建链接，无法链接时复制。Antigravity 始终复制。停用保留库内版本。</p>${fields}`, {
+      <p>优先链接，失败时复制。Antigravity 仅复制。停用保留库内版本。</p>${fields}`, {
       label: '应用更改', submit: async form => {
         const changes = [];
         for (const skill of items) {
@@ -476,7 +479,7 @@
       if (filtered) return empty('没有匹配的技能', '', btn('清除筛选', 'clear-filters'));
       if (ws.view === 'external') return empty('未发现外部技能');
       if (ws.view === 'installed') return empty('当前工作区未安装技能', '', btn('查看技能库', 'view', { value: 'library' }));
-      return empty('技能库为空', '', btn('导入技能', 'import', { glyph: 'plus', tone: 'primary' }));
+      return empty('技能库为空');
     }
     return `<div class="skills-results-head"><p class="skills-result-count">${items.length} 项技能</p>${ws.view === 'library' ? `<div class="skills-actions" id="skillsBatch">${batchControls(ws, items)}</div>` : ''}</div>${ws.agent === 'shared' ? sharedGrid(ws, items) : '<div class="skills-card-grid">' + items.map(skill => card(ws, skill)).join('') + '</div>'}`;
   }
@@ -520,7 +523,7 @@
   const githubButton = ws => btn('通过 GitHub 连接', 'github-connect', { disabled: !!ws.busy || ws.sync?.git_available === false });
   function renderBackup(ws) {
     const sync = ws.sync;
-    return `<section class="skills-section"><header class="skills-section-head"><div><h2>本地备份</h2><p>${agents[ws.agent]} 工作区的备份与恢复</p></div>${btn('创建备份', 'backup-create', { glyph: 'archive', tone: 'primary', disabled: !!ws.busy })}</header>
+    return `<section class="skills-section"><header class="skills-section-head"><div><h2>本地备份</h2></div>${btn('创建备份', 'backup-create', { glyph: 'archive', tone: 'primary', disabled: !!ws.busy })}</header>
       ${note(ws.readErrors.backup_list, 'alert')}${ws.backups ? ws.backups.length ? `<ul class="skills-records">${ws.backups.map(item => `<li><div><strong>${esc(reasons[item.reason] || '备份')}</strong><span>${esc([dateLabel(item.created_at), item.backup_id, Number.isFinite(item.file_count) ? `${item.file_count} 个文件` : ''].filter(Boolean).join(' · '))}</span></div>${btn('恢复', 'backup-restore', { value: item.backup_id, disabled: !!ws.busy })}</li>`).join('')}</ul>` : '<p class="skills-muted">暂无备份记录</p>' : ws.pending.has('backup_list') ? loading('正在读取备份…') : ''}</section>
       <section class="skills-section"><header class="skills-section-head"><div><h2>远程同步</h2><p>${esc(sync ? syncLabels[sync.state] || (sync.connected ? '已连接' : '未连接') : '同步状态')}</p></div><div class="skills-actions">${githubButton(ws)}${btn(sync?.connected ? '手动更换连接' : '手动连接', 'sync-connect', { disabled: !!ws.busy || !sync || sync.git_available === false })}</div></header>
       ${note(ws.readErrors.sync_status, 'alert')}${sync ? `<dl class="skills-meta"><div><dt>远程仓库</dt><dd>${esc(sync.remote_url || '未配置')}</dd></div><div><dt>分支</dt><dd>${esc(sync.branch || '—')}</dd></div><div><dt>上次同步</dt><dd>${esc(dateLabel(sync.last_synced_at) || '—')}</dd></div></dl>${sync.git_available === false ? note('本机未找到 Git，暂不能同步。') : ''}${sync.connected ? `<div class="skills-actions">${btn('推送到远端', 'sync-push', { disabled: !!ws.busy || sync.git_available === false })}${btn('从远端拉取', 'sync-pull', { disabled: !!ws.busy || sync.git_available === false })}${ws.conflict ? btn('处理冲突', 'sync-conflict', { tone: 'warning' }) : ''}</div>` : ''}` : ws.pending.has('sync_status') ? loading('正在读取同步状态…') : ''}</section>${activitySection()}`;
@@ -528,7 +531,7 @@
 
   function renderSettings(ws) {
     const root = rootPath(ws.rootInfo ?? ws.data?.root);
-    return `<section class="skills-section"><header class="skills-section-head"><div><h2>全局技能目录</h2><p>当前工作区：${agents[ws.agent]}</p></div>${btn('读取目录', 'read-root', { glyph: 'refresh', disabled: ws.pending.has('root') })}</header>
+    return `<section class="skills-section"><header class="skills-section-head"><div><h2>全局技能目录</h2></div>${btn('读取目录', 'read-root', { glyph: 'refresh', disabled: ws.pending.has('root') })}</header>
       ${note(ws.readErrors.root, 'alert')}<dl class="skills-meta"><div><dt>安装路径</dt><dd><code>${esc(root || '未读取到路径')}</code></dd></div></dl>
       <div class="skills-actions">${btn('更改目录', 'edit-root', { disabled: !!ws.busy || !root })}${btn('恢复默认目录', 'reset-root', { disabled: !!ws.busy || !root })}</div></section>${renderAutomation(ws)}<section class="skills-section"><header class="skills-section-head"><h2>备份仓库</h2><div class="skills-actions">${githubButton(ws)}${btn('查看备份与同步', 'view', { value: 'backup' })}</div></header></section>${renderAutoSync(ws)}${activitySection()}`;
   }
@@ -539,11 +542,11 @@
     const upstream = state?.upstream;
     const toggle = (id, label, checked, disabled) => `<label class="skills-auto-toggle"><input type="checkbox" role="switch" id="${id}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}>${label}</label>`;
     return `<section class="skills-section">
-      <header class="skills-section-head"><div><h2>简介翻译</h2><p>通过 DeepL 翻译简介，译文保存在本机。</p></div>${toggle('skillsTranslate', '自动翻译', settings.translate, !state || !!ws.busy || !state.key_available && !settings.translate)}</header>
+      <header class="skills-section-head"><div><h2>简介翻译</h2><p>DeepL 翻译，结果保存在本机。</p></div>${toggle('skillsTranslate', '自动翻译', settings.translate, !state || !!ws.busy || !state.key_available && !settings.translate)}</header>
       ${state?.key_available === false ? note(translationErrors.translation_key_missing) : ''}
       ${ws.translationError && state?.key_available ? note(ws.translationError, 'alert') : ''}
     </section><section class="skills-section">
-      <header class="skills-section-head"><div><h2>GitHub 技能更新</h2><p>每天首次启动看板时检查上游，更新未修改的受管技能。</p></div>${toggle('skillsGitHubAuto', '自动更新', settings.github_auto, !state || !!ws.busy)}</header>
+      <header class="skills-section-head"><div><h2>GitHub 技能更新</h2><p>每天首次启动时更新未修改的受管技能。</p></div>${toggle('skillsGitHubAuto', '自动更新', settings.github_auto, !state || !!ws.busy)}</header>
       ${note(ws.readErrors.automation, 'alert')}
       ${settings.github_auto && upstream?.checked_at ? `<dl class="skills-meta"><div><dt>上次检查</dt><dd>${esc(dateLabel(upstream.checked_at))}</dd></div><div><dt>检查结果</dt><dd>关联 ${esc(upstream.linked ?? 0)} 项，更新 ${esc(upstream.updated ?? 0)} 项，跳过 ${esc(upstream.skipped ?? 0)} 项，失败 ${esc(upstream.failed ?? 0)} 项</dd></div></dl>` : ''}
     </section>`;
@@ -586,7 +589,7 @@
     const counts = { library: visible.filter(skill => !isExternal(skill)).length, installed: installedSkills(visible).length, external: visible.filter(isExternal).length };
     const root = rootPath(ws.data?.root ?? ws.rootInfo);
     host.innerHTML = `<div class="skills-context">
-      <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'shared' ? 'layers' : active === 'codex' ? 'terminal' : active === 'hermes' ? 'hermes' : 'antigravity')}</span><div><h2>${active === 'shared' ? '统一技能库' : agents[active] + ' 全局工作区'}</h2>${root ? `<code title="${esc(root)}">${esc(root)}</code>` : ''}</div></div>
+      <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'shared' ? 'layers' : active === 'codex' ? 'terminal' : active === 'hermes' ? 'hermes' : 'antigravity')}</span><div><h2 title="${esc(root || '')}">${active === 'shared' ? '统一技能库' : agents[active] + ' 全局工作区'}</h2></div></div>
       <div class="skills-context-tools"><div class="skills-segment" role="group" aria-label="全局工作区">${Object.entries(agents).map(([key, label]) => `<button type="button" data-skill-action="agent" data-value="${key}" aria-pressed="${key === active}">${label}</button>`).join('')}</div>${btn('刷新', 'refresh', { glyph: 'refresh', disabled: ws.pending.has('state') || !!ws.busy })}${btn('导入技能', 'import', { glyph: 'plus', tone: 'primary', disabled: !!ws.busy })}</div>
     </div>
     <nav class="skills-nav" aria-label="技能管理页面">${Object.entries(active === 'shared' ? sharedViews : views).map(([key, label]) => `<button type="button" data-skill-action="view" data-value="${key}" ${key === ws.view ? 'aria-current="page"' : ''}><span>${label}</span>${ws.data && key in counts ? `<span class="skills-count">${counts[key]}</span>` : ''}</button>`).join('')}</nav>
@@ -930,7 +933,7 @@
       const statuses = { added: '新增', modified: '修改', deleted: '删除' };
       const repo = result.github || (skill.source?.kind === 'github' ? skill.source : null);
       const binding = !!github;
-      const body = `${repo ? '<p>GitHub · ' + esc(githubLabel(repo)) + '</p>' : ''}${ws.agent === 'shared' && isInstalled(skill) ? '<p>应用更新会同步到所有已启用的受管安装。</p>' : ''}<p>${changes.length ? `${changes.length} 个文件有变更` : '没有实质内容变更。'}</p>
+      const body = `${repo ? '<p>GitHub · ' + esc(githubLabel(repo)) + '</p>' : ''}${ws.agent === 'shared' && isInstalled(skill) ? '<p>更新将同步至已启用的工具。</p>' : ''}<p>${changes.length ? `${changes.length} 个文件有变更` : '内容无变化。'}</p>
         ${result?.revision ? `<p class="skills-muted">来源提交 <code>${esc(text(result.revision).slice(0, 12))}</code></p>` : ''}
         ${result?.local_modified ? note('已保留本地改动。请先导出现有副本或核对差异，再决定如何处理。', 'alert') : ''}
         ${result?.truncated ? note('预览已截断，部分差异未展示。') : ''}<div class="skills-diff">${changes.map(item => `<details class="skills-document"><summary>${esc(statuses[item.status] || item.status)} · ${esc(item.path)}</summary><pre>${esc(text(item.diff) || (item.binary ? '二进制文件' : '未展示差异'))}</pre></details>`).join('')}</div>
@@ -1091,7 +1094,7 @@
       }
       if (action === 'shared-discover') {
         const results = ws.data.discovered.map((item, i) => `<li><div><strong>${esc(item.name)} · ${targetNames[item.agent]}</strong><small>${esc(item.path)}</small></div>${btn('预览导入', 'shared-preview', { value: i })}</li>`);
-        return showModal('发现本机技能', `<p>只列出普通技能目录。导入会在统一库保留独立副本，原目录继续由原工具管理。</p><ul class="skills-records">${results.join('')}</ul>`);
+        return showModal('发现本机技能', `<p>仅列出普通目录。导入只复制，原工具仍管理原件。</p><ul class="skills-records">${results.join('')}</ul>`);
       }
       if (action === 'shared-preview') {
         const entry = ws.data.discovered[Number(value)];
@@ -1102,7 +1105,7 @@
           const entry = ws.data.agents[a];
           return '<div><dt>' + targetNames[a] + '</dt><dd>' + esc(entry.root) + (entry.available ? '' : ' · 不可用，请检查路径或访问权限') + '</dd></div>';
         });
-        return showModal('工具安装目录', '<dl class="skills-meta">' + paths.join('') + '</dl><p>Codex、Hermes 和 Antigravity 沿用各工作区的设置。启用技能时才创建缺少的目录。</p>');
+        return showModal('工具安装目录', '<dl class="skills-meta"><div><dt>统一库</dt><dd>' + esc(ws.data.root) + '</dd></div>' + paths.join('') + '</dl><p>缺少的目录会在启用时创建。</p>');
       }
       if (action === 'shared-batch') return editTargets(ws, selectedItems(ws));
       if (action === 'shared-toggle') return toggleTarget(ws, selectedSkill(ws, value), control.dataset.target);

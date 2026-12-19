@@ -6,27 +6,27 @@
   const PAGE_MODULES = Object.freeze({
     overview: [
       { id: 'overview-kpis', span: 12, label: '关键指标' },
-      { id: 'overview-trend', span: 12, label: '每日费用与 Token 趋势' },
+      { id: 'overview-trend', span: 12, label: '每日趋势' },
       { id: 'overview-comparison', span: 4, label: '期间对比' },
-      { id: 'overview-cache', span: 4, label: '缓存与输入拆分' },
+      { id: 'overview-cache', span: 4, label: '输入与缓存' },
       { id: 'overview-ttft', span: 4, label: '首字延迟' },
-      { id: 'overview-models', span: 12, label: '模型 Token 统计' }
+      { id: 'overview-models', span: 12, label: '模型用量' }
     ],
     trends: [
-      { id: 'trends-workspace', span: 6, label: '工作空间活跃分布' },
-      { id: 'trends-activity', span: 6, label: '日活分布' },
-      { id: 'trends-requests', span: 6, label: '单次请求 Token 大小分布' },
-      { id: 'trends-models', span: 6, label: '模型日使用分布汇总' }
+      { id: 'trends-workspace', span: 6, label: '工作空间请求量' },
+      { id: 'trends-activity', span: 6, label: '活跃时段' },
+      { id: 'trends-requests', span: 6, label: '单次请求 Token 分布' },
+      { id: 'trends-models', span: 6, label: '各模型每日用量' }
     ],
     usage: [
-      { id: 'usage-daily', span: 12, label: '每日模型用量明细' },
+      { id: 'usage-daily', span: 12, label: '每日模型用量' },
       { id: 'usage-requests', span: 12, label: '单次请求明细' },
       { id: 'usage-sessions', span: 12, label: '会话明细' },
       { id: 'usage-tasks', span: 12, label: '任务与代理消耗' }
     ],
     pricing: [
       { id: 'pricing-rules', span: 12, label: '价格规则' },
-      { id: 'pricing-diagnostics', span: 12, label: '数据来源与扫描诊断' }
+      { id: 'pricing-diagnostics', span: 12, label: '数据源诊断' }
     ]
   });
   const viewNames = new Set(Object.keys(PAGE_MODULES));

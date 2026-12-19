@@ -218,7 +218,7 @@
       const sign = !known ? 'flat' : delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
       const currentLabel = item.currentLabel ?? (item.available === false ? '未提供' : item.format(item.value));
       const priorLabel = item.priorLabel ?? (item.oldAvailable === false ? '未提供' : item.format(item.old));
-      return `<article class="analytics-metric"><span>${esc(item.label)}</span><strong>${esc(currentLabel)}</strong><small>上期 ${esc(priorLabel)} · <i class="delta-${sign}">${esc(percent)}</i></small></article>`;
+      return `<article class="analytics-metric"><span>${esc(item.label)}</span><strong>${esc(currentLabel)}</strong><small>上期 ${esc(priorLabel)}${known && (item.old > 0 || item.value === 0) ? ` · <i class="delta-${sign}">${esc(percent)}</i>` : ''}</small></article>`;
     }).join('');
   }
 
@@ -257,14 +257,14 @@
     const savingsStatus = pricingStatus.status(summary);
     const items = [
       ['未缓存输入', freshInput === undefined ? '未提供' : compact(freshInput), freshInput === undefined ? '日志未提供拆分' : `${number(input)} 输入 Token`],
-      ['缓存读取', !readAvailable ? '未提供' : compact(cacheRead), !readAvailable ? '日志未提供' : `${number(readCount || requestCount)} / ${number(requestCount || readCount)} 条请求提供字段${requestCount > readCount && readCount > 0 ? ' · 部分记录可用' : ''}`],
-      ['缓存写入', !writeAvailable ? '未提供' : compact(cacheWrite), !writeAvailable ? '日志未提供' : `${number(writeCount || requestCount)} 条请求提供字段`],
+      ['缓存读取', !readAvailable ? '未提供' : compact(cacheRead), !readAvailable ? '' : `样本 ${number(readCount || requestCount)} / ${number(requestCount || readCount)}`],
+      ['缓存写入', !writeAvailable ? '未提供' : compact(cacheWrite), !writeAvailable ? '' : `样本 ${number(writeCount || requestCount)}`],
       [`缓存节省（${currentCostLabel()}）`, selectedSavings === undefined ? '未提供' : pricingStatus.label(savingsStatus, currency(selectedSavings)), selectedSavings === undefined ? '缺少可用缓存价格' : '按当前价格规则估算']
     ];
     const validRate = rate !== null && readAvailable && Number.isFinite(rate) && rate >= 0 && rate <= 1;
-    $('#cacheOverview').innerHTML = `<div class="cache-rate"><span>缓存命中率 <small>按输入 Token</small></span><strong>${esc(cachePercent(rate, validRate))}</strong></div><div class="cache-track" ${validRate ? `role="meter" aria-label="缓存命中率，按提供缓存字段样本的输入 Token" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${(rate * 100).toFixed(1)}"` : 'aria-hidden="true"'}><i style="width:${validRate ? rate * 100 : 0}%"></i></div><p class="cache-scale">${validRate ? `<span>命中 ${cachePercent(rate, true)}</span><span>未命中 ${cachePercent(1 - rate, true)}</span>` : '<span>缺少有效样本，暂不显示占用比例</span>'}</p>`;
+    $('#cacheOverview').innerHTML = `<div class="cache-rate"><span>缓存命中率 <small>按输入 Token</small></span><strong>${esc(cachePercent(rate, validRate))}</strong></div><div class="cache-track" ${validRate ? `role="meter" aria-label="缓存命中率，按提供缓存字段样本的输入 Token" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${(rate * 100).toFixed(1)}"` : 'aria-hidden="true"'}><i style="width:${validRate ? rate * 100 : 0}%"></i></div><p class="cache-scale">${validRate ? `<span>命中 ${cachePercent(rate, true)}</span><span>未命中 ${cachePercent(1 - rate, true)}</span>` : '<span>暂无有效样本</span>'}</p>`;
     $('#cacheMetrics').innerHTML = items.map(item => `<article class="analytics-metric"><span>${esc(item[0])}</span><strong>${esc(item[1])}</strong><small>${esc(item[2])}</small></article>`).join('');
-    const partial = requestCount && readCount > 0 && readCount < requestCount ? `缓存占比按 ${number(readCount)} / ${number(requestCount)} 条请求中提供缓存字段的样本统计，未将其余记录按缓存为 0 计入。` : '缓存字段未提供时会显示“未提供”，与实际为 0 区分。';
+    const partial = requestCount && readCount > 0 && readCount < requestCount ? `仅统计有缓存字段的请求，缺失值不计作 0。` : '';
     $('#cacheNote').textContent = partial;
   }
 
@@ -320,7 +320,7 @@
     const scope = data && data.requestMetrics || {};
     if (scope.scope === 'not_applicable') {
       $('#ttftCoverage').textContent = '不适用';
-      $('#ttftMetrics').innerHTML = `<p class="panel-description">${esc(scope.reason)}</p>`;
+      $('#ttftMetrics').innerHTML = `<p class="panel-description">Hermes 不提供首字延迟。</p>`;
       $('#speedExclusions').innerHTML = '';
       return;
     }
@@ -331,18 +331,19 @@
     const requests = numeric(get(summary, 'requests', 'request_count', 'requestCount'));
     const rawCoverage = get(summary, 'ttft_coverage', 'ttftCoverage');
     const coverage = rawCoverage === undefined ? (requests > 0 ? samples / requests : null) : numeric(rawCoverage);
-    $('#ttftCoverage').textContent = `${cachePercent(coverage, coverage !== null)} 覆盖 · ${number(samples)} 个样本${scope.reason ? ` · ${scope.reason}` : ''}`;
+    $('#ttftCoverage').textContent = scope.scope === 'antigravity' ? 'Antigravity 未提供'
+      : `${scope.scope === 'request_sources' || scope.scope === 'codex_only' ? '仅 Codex · ' : ''}覆盖 ${cachePercent(coverage, coverage !== null)}`;
     const items = [
-      ['中位首字延迟', median === undefined || samples <= 0 ? '—' : `${number(median)} ms`, 'P50'],
-      ['P90 首字延迟', p90 === undefined || samples <= 0 ? '—' : `${number(p90)} ms`, '90% 样本不超过'],
+      ['中位数', median === undefined || samples <= 0 ? '—' : `${number(median)} ms`, 'P50'],
+      ['P90', p90 === undefined || samples <= 0 ? '—' : `${number(p90)} ms`, '90% 样本不超过'],
       ['有效样本', number(samples), requests ? `共 ${number(requests)} 次请求` : '请求数未提供']
     ];
     $('#ttftMetrics').innerHTML = items.map(item => `<article class="analytics-metric"><span>${esc(item[0])}</span><strong>${esc(item[1])}</strong><small>${esc(item[2])}</small></article>`).join('');
     const exclusions = data && data.speed_exclusions || {};
     const entries = Object.entries(exclusions).filter(([, count]) => numeric(count) > 0);
     $('#speedExclusions').innerHTML = entries.length
-      ? `<span class="exclusion-heading">轮次速度未纳入样本的原因</span>${entries.map(([key, count]) => `<span class="exclusion-chip">${esc(exclusionLabels[key] || key)} · ${number(count)}</span>`).join('')}`
-      : '<span class="exclusion-heading">暂无排除记录</span>';
+      ? `<span class="exclusion-heading">轮次速度排除项</span>${entries.map(([key, count]) => `<span class="exclusion-chip">${esc(exclusionLabels[key] || key)} · ${number(count)}</span>`).join('')}`
+      : '';
   }
 
   function dailyRows(data) {
@@ -385,7 +386,7 @@
   function renderTrend() {
     const host = $('#analyticsTrendChart');
     const rows = dailyRows(state.dashboard);
-    if (!rows.length) { $('#trendSummary').innerHTML = ''; host.innerHTML = '<div class="chart-empty"><div><strong>暂无趋势数据</strong><p>当前日期范围内没有按日统计。</p></div></div>'; return; }
+    if (!rows.length) { $('#trendSummary').innerHTML = ''; $('#trendMetricNote').textContent = ''; host.innerHTML = '<div class="chart-empty"><div><strong>暂无趋势数据</strong></div></div>'; return; }
     const metric = $('#trendMetric').value;
     const before = currentCostKey() === 'costBefore';
     const metricName = { tokens: 'Token', requests: '请求数', cost: `费用（${currentCostLabel()}）`, cache: '缓存读取 Token', cache_savings: `缓存节省（${currentCostLabel()}）` }[metric] || 'Token';
@@ -394,8 +395,8 @@
     const available = row => !monetaryMetric || row.pricingStatus !== 'unpriced';
     if (monetaryMetric && !rows.some(available)) {
       $('#trendSummary').innerHTML = '';
-      host.innerHTML = '<div class="chart-empty"><div><strong>当前范围暂无可计价数据</strong><p>请在“价格与数据”中核对价格规则，或切换 Token 指标查看用量。</p></div></div>';
-      $('#trendMetricNote').textContent = '未计价记录不按零费用绘制。';
+      host.innerHTML = '<div class="chart-empty"><div><strong>暂无可计价数据</strong><p>请核对价格规则，或切换到 Token。</p></div></div>';
+      $('#trendMetricNote').textContent = '未计价不等于免费。';
       return;
     }
     const values = rows.map(row => available(row) ? value(row) : null);
@@ -446,7 +447,7 @@
     svg += '</svg>';
     host.innerHTML = svg + `<details class="chart-data"><summary>查看每日数据</summary><div class="table-wrap"><table><caption class="sr-only">每日${esc(metricName)}趋势数据</caption><thead><tr><th scope="col">日期</th><th scope="col" class="num">${esc(metricName)}</th></tr></thead><tbody>${rows.map(row => `<tr><td>${esc(row.date)}</td><td class="num">${esc((available(row) ? formatValue(value(row), row.pricingStatus) : '未计价'))}</td></tr>`).join('')}</tbody></table></div></details>`;
     if (window.CodexDashboard && window.CodexDashboard.enhanceChartTooltips) window.CodexDashboard.enhanceChartTooltips();
-    $('#trendMetricNote').textContent = metric === 'cost' ? `费用趋势按${currentCostLabel()}显示；未计价记录不计入费用。` : metric === 'cache' ? '缓存趋势按可用的缓存读取 Token 汇总。' : metric === 'cache_savings' ? `缓存节省按${currentCostLabel()}显示，并依赖缓存单价配置。` : `当前显示每日${metricName}。`;
+    $('#trendMetricNote').textContent = metric === 'cost' ? `${currentCostLabel()} · 不含未计价记录` : metric === 'cache_savings' ? `${currentCostLabel()} · 按缓存单价估算` : '';
   }
 
   function showMissingCache(row, availableField, aliases) {
@@ -600,7 +601,7 @@
     }).join('');
     $('#sessionsPanel').setAttribute('aria-busy', String(state.sessionsLoading));
     $('#sessionsMeta').textContent = `${number(rows.length)} 个会话`;
-    $('#sessionsStatus').textContent = state.sessionsError ? `会话读取失败：${state.sessionsError}。${rows.length ? '仍显示上次读取的记录。' : '请点击顶部刷新重试。'}` : state.sessionsLoading ? '正在更新会话…' : !rows.length ? '当前筛选范围没有可关联的会话。' : state.sessionOmitted ? `${number(state.sessionOmitted)} 条请求缺少会话标识，未合并到会话中。` : '仅显示统计元数据，不包含对话正文。';
+    $('#sessionsStatus').textContent = state.sessionsError ? `会话读取失败：${state.sessionsError}。${rows.length ? '仍显示上次读取的记录。' : '请点击顶部刷新重试。'}` : state.sessionsLoading ? '正在更新会话…' : !rows.length ? '暂无会话' : state.sessionOmitted ? `${number(state.sessionOmitted)} 条请求缺少会话标识，已排除。` : '不含对话正文。';
     $('#sessionsPageSummary').textContent = `第 ${state.sessionPage} / ${pageCount} 页 · 每页 20 个会话`;
     $('#sessionsPrev').disabled = state.sessionPage <= 1 || state.sessionsLoading;
     $('#sessionsNext').disabled = state.sessionPage >= pageCount || state.sessionsLoading;
@@ -613,7 +614,7 @@
     const rows = state.requests.data || [];
     $('#requestsEmpty').hidden = rows.length > 0;
     if (error) $('#requestsEmpty').textContent = `请求明细暂不可用（${error}）。`;
-    else $('#requestsEmpty').textContent = state.requestsLoading ? '正在读取请求明细…' : '当前筛选范围没有请求明细。';
+    else $('#requestsEmpty').textContent = state.requestsLoading ? '正在读取请求明细…' : '暂无请求记录';
     $('#requestsPanel').setAttribute('aria-busy', String(state.requestsLoading));
     const mode = currentCostKey();
     body.innerHTML = rows.map(row => {
@@ -635,7 +636,7 @@
     $('#requestsPageSummary').textContent = state.requestsLoading ? `${total ? summary : '请求明细'} · 更新中…` : summary;
     $('#requestsPrev').disabled = state.requestsLoading || !total || page <= 1;
     $('#requestsNext').disabled = state.requestsLoading || !total || page >= totalPages;
-    const context = state.requestsContext || '点击每日汇总行，可定位对应日期和模型的请求。';
+    const context = state.requestsContext || '在每日汇总中选行查看对应请求。';
     showStatus($('#requestsContext'), error ? `请求明细更新失败（${error}）。${rows.length ? '仍显示上次读取的记录。' : context}` : context, Boolean(error));
     $('#clearSessionFilter').hidden = !state.sessionThread;
     $('#exportRequests').disabled = state.requestsLoading || !rows.length;
@@ -656,7 +657,7 @@
     const body = $('#tasksTable tbody');
     const tasks = state.tasks || [];
     $('#tasksEmpty').hidden = tasks.length > 0;
-    $('#tasksEmpty').textContent = error ? `任务统计暂不可用（${error}）。` : state.tasksLoading ? '正在读取任务统计…' : '当前筛选范围没有任务归属数据。';
+    $('#tasksEmpty').textContent = error ? `任务统计暂不可用（${error}）。` : state.tasksLoading ? '正在读取任务统计…' : '暂无任务记录';
     $('#tasksTable').setAttribute('aria-busy', String(state.tasksLoading));
     const summary = state.dashboard && state.dashboard.summary || {};
     const totalCost = selectedCost(summary);
@@ -876,11 +877,11 @@
       loaded: '已读取', partial: '部分读取异常', error: '读取异常'
     };
     const statusHints = {
-      pending: '等待自动扫描，或点下方「立即扫描」。',
+      pending: '等待自动扫描，或选择“立即同步”。',
       not_configured: '先启动对应工具并发起一次请求，再核对下面的路径。',
       empty: '路径可读但还没有用量。发起一次请求后，再刷新诊断。',
-      partial: '已经保存的用量不会丢失。请检查下方路径、权限和日志格式，再扫描。',
-      error: '请检查下方路径、权限和文件格式，再扫描；已有历史仍会保留。'
+      partial: '请核对路径、权限和日志格式后重扫。历史已保留。',
+      error: '请核对路径、权限和格式后重扫。历史已保留。'
     };
     const pathLabels = {
       pending: '未扫描', readable: '可读', optional_missing: '尚无归档（正常）',
@@ -899,14 +900,14 @@
           ? '请核对 ANTIGRAVITY_HOME（默认 ~/.gemini/antigravity/brain），并在 Antigravity 中完成一次对话后刷新诊断。'
           : statusHints[source.status];
       const locationHint = codex
-        ? '非默认位置请核对启动环境的 CODEX_HOME。'
+        ? '自定义路径请核对 CODEX_HOME。'
         : antigravity
-          ? '非默认位置请核对 ANTIGRAVITY_HOME，或用 --antigravity-root 指定目录。'
-          : '非默认位置请核对 HERMES_HOME，或用 --hermes-db 指定数据库。';
+          ? '自定义路径请核对 ANTIGRAVITY_HOME 或 --antigravity-root。'
+          : '自定义路径请核对 HERMES_HOME 或 --hermes-db。';
       const scope = codex
-        ? '<p class="analytics-muted">看板只统计这些目录里的 Token 用量事件。ChatGPT 派发的任务即使在本机执行，缺少这类事件时，用量仍未知。</p>'
+        ? '<p class="analytics-muted">仅统计本机日志中的 Token 事件，未记录的用量未知。</p>'
         : antigravity
-          ? '<p class="analytics-muted">读取本机 Antigravity 的 brain/*/.system_generated/logs/transcript.jsonl 单次模型请求记录；费用按公开 PAYG 参考价估算，可在“价格规则”自定义覆盖。</p>'
+          ? '<p class="analytics-muted">按 transcript.jsonl 中的请求统计，默认按公开 PAYG 价估算。</p>'
           : '';
       const rows = paths.map(item => {
         const count = item.records_seen !== undefined ? ` · ${knownNumber(item.records_seen)} 条源记录`
@@ -958,7 +959,7 @@
       const model = get(item, 'model', 'name'), provider = get(item, 'provider');
       const action = model && provider && provider !== '*' ? `<button class="table-action" type="button" data-fill-model="${esc(model)}" data-fill-provider="${esc(provider)}">添加价格规则</button>` : '';
       return `<li>${esc(model)} · ${esc(provider)} · ${number(item.total_tokens)} Token ${action}</li>`;
-    }).join('')}</ul><p class="analytics-muted">请核对生效时间，保存后可在价格规则页按筛选范围补算。</p>` : '<p class="analytics-muted">当前没有未计价模型。</p>';
+    }).join('')}</ul><p class="analytics-muted">核对生效时间后，可在“价格规则”补算。</p>` : '<p class="analytics-muted">当前没有未计价模型。</p>';
   }
 
   function providerEntries() {
@@ -1017,7 +1018,7 @@
       state.pricingRules = Array.isArray(payload.rules) ? payload.rules : [];
       state.catalog = payload.catalog && typeof payload.catalog === 'object' ? payload.catalog : payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : {};
       renderPricing();
-      showStatus($('#pricingStatus'), '价格规则已载入。');
+      showStatus($('#pricingStatus'), '');
     } catch (error) {
       state.pricingUnavailable = true;
       state.pricingRules = [];
@@ -1272,7 +1273,7 @@
       if (!button) return;
       state.sessionThread = button.dataset.sessionThread;
       state.sessionSourceKind = button.dataset.sessionSource || ''; state.sessionSourceIdentity = button.dataset.sessionIdentity || '';
-      state.requestsContext = `当前定位会话：${state.sessionThread.slice(0, 12)}…，保持全局日期与筛选。`;
+      state.requestsContext = `当前定位会话 ${state.sessionThread.slice(0, 12)}…`;
       state.requestPage = 1;
       if (window.CodexDashboardLayout) window.CodexDashboardLayout.showView('usage', 'requests');
       loadRequestPage({ force: true });

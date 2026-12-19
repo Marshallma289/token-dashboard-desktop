@@ -639,7 +639,7 @@
     });
     const cacheAvailable = cacheRate !== null && cacheRate !== undefined && cacheReadAvailableCount > 0;
     const cacheCoverageText = requests > 0
-      ? `${formatNumber(cacheReadAvailableCount)} / ${formatNumber(requests)} 条请求提供缓存字段${cacheReadAvailableCount > 0 && cacheReadAvailableCount < requests ? ' · 部分记录可用' : ''}`
+      ? `缓存字段 ${formatNumber(cacheReadAvailableCount)} / ${formatNumber(requests)} 次`
       : cacheReadAvailableCount > 0 ? `${formatNumber(cacheReadAvailableCount)} 条提供缓存字段` : '暂无可用缓存记录';
     return { total, input, output, requests, active, models, cache, cacheInput, cacheRate, cacheRateText: formatCachePercent(cacheRate || 0, cacheAvailable), cacheAvailable, cacheCoverageText, cacheReadAvailableCount, cacheWriteAvailableCount, freshInput, cost, costBefore, costAfter, pricedTokens, unpricedTokens, coverage, pricingStatus: availability, ...speed };
   }
@@ -742,21 +742,21 @@
     if (!node) return;
     const end = (data && data.localDate) || dateKey(new Date());
     if (state.range === 'custom' && state.customStartDate && state.customEndDate) {
-      node.textContent = `${dateLabel(state.customStartDate, true)} — ${dateLabel(state.customEndDate, true)} · 自定义日期（含首尾）`;
+      node.textContent = `${dateLabel(state.customStartDate, true)} — ${dateLabel(state.customEndDate, true)}（含首尾）`;
       return;
     }
     if (state.range === 'all') {
-      node.textContent = `全部历史数据，截止 ${dateLabel(end, true)}`;
+      node.textContent = `全部历史 · 截至 ${dateLabel(end, true)}`;
       return;
     }
     const days = Math.max(1, toNumber(state.range));
     const startDate = new Date(`${end}T12:00:00`);
     startDate.setDate(startDate.getDate() - days + 1);
     const start = dateKey(startDate);
-    node.textContent = `${dateLabel(start, true)} — ${dateLabel(end, true)} · 截止今日`;
+    node.textContent = `${dateLabel(start, true)} — ${dateLabel(end, true)}`;
   }
 
-  function emptyChart(host, title = '暂无数据', description = '当前筛选范围内没有可展示的记录。') {
+  function emptyChart(host, title = '暂无数据', description = '试试其他日期或筛选条件。') {
     if (!host) return;
     host.innerHTML = `<div class="chart-empty"><div><strong>${htmlEscape(title)}</strong><p>${htmlEscape(description)}</p></div></div>`;
   }
@@ -842,19 +842,26 @@
     const costDetails = m.unpricedTokens
       ? `${formatCompact(m.unpricedTokens)} token 未计价${unpriced.length ? ` · ${unpriced.slice(0, 2).join('、')}${unpriced.length > 2 ? '等' : ''}` : ''}`
       : '全部 Token 已按配置的计价规则计算';
-    const costSub = m.total > 0
-      ? `计价覆盖率 ${formatPercent(m.coverage)} · ${m.unpricedTokens ? `${formatCompact(m.unpricedTokens)} Token 未计价` : m.pricingStatus !== 'priced' ? '含未计价请求' : '全部已计价'}`
-      : '计价覆盖率 — · 暂无用量';
+    const coverage = `计价覆盖 ${formatPercent(m.coverage)}`;
+    const costSub = m.total <= 0 ? '暂无用量'
+      : m.unpricedTokens ? `${coverage} · ${formatCompact(m.unpricedTokens)} Token 未计价`
+      : m.pricingStatus !== 'priced' ? `${coverage} · 含未计价请求` : coverage;
     const activeCost = state.costMode === 'before' ? m.costBefore : m.costAfter;
+    const hasHermes = data.dailyModelUsage.some(row => row.sourceKind === 'hermes');
+    const scope = data.requestMetrics?.scope;
+    const speedNote = scope === 'not_applicable' ? 'Hermes 不提供轮次计时'
+      : scope === 'antigravity' ? 'Antigravity 不提供轮次计时'
+      : (scope === 'request_sources' || scope === 'codex_only' ? '仅 Codex · ' : '')
+        + (m.speedSampleCount > 0 ? `${formatNumber(m.speedSampleCount)} 个完整轮次` : '暂无完整轮次');
     const cards = [
       [`预估费用 USD · ${state.costMode === 'before' ? '折扣前' : '折扣后'}`, pricingStatus.label(m.pricingStatus, formatCurrency(activeCost)), costSub, activeCost, costDetails],
-      [timeAttribution.summary_incomplete ? '总 Token（已确认）' : '总 Token', formatCompact(m.total), timeAttribution.summary_incomplete ? '跨日累计未能完整归入当前范围' : '含 Hermes 独立缓存桶；Reasoning 为输出子集', m.total],
+      [timeAttribution.summary_incomplete ? '总 Token（已确认）' : '总 Token', formatCompact(m.total), timeAttribution.summary_incomplete ? '跨日累计未能完整归入当前范围' : hasHermes ? '含 Hermes 独立缓存，推理计入输出' : '推理已计入输出', m.total],
       ['今日 Token', timeAttribution.today_incomplete ? '未完整' : formatCompact(today), timeAttribution.today_incomplete ? `已确认 ${formatNumber(today)} Token · 跨日累计未分日` : todayRows.length ? `${todayRows.length} 条模型记录` : '今日暂无记录', timeAttribution.today_incomplete ? '未完整' : today],
-      ['请求数', formatCompact(m.requests), 'Hermes 按 API 调用次数计数', m.requests],
-      ['活跃工作空间', formatNumber(m.active), '有请求记录的空间', m.active],
-      ['模型 / 供应商', formatNumber(m.models), '去重后的组合数', m.models],
-      ['缓存占比', m.cacheRateText, m.cacheAvailable ? `${formatCompact(m.cache)} cache tokens · ${m.cacheCoverageText}` : m.cacheCoverageText, m.cacheRate],
-      ['轮次平均输出速度', data.requestMetrics && data.requestMetrics.scope === 'not_applicable' ? '不适用' : formatSpeed(m), data.requestMetrics && data.requestMetrics.reason ? data.requestMetrics.reason : m.speedSampleCount > 0 ? `${formatNumber(m.speedSampleCount)} 个完整轮次样本` : '暂无完整计时轮次', formatSpeed(m)]
+      ['请求数', formatCompact(m.requests), hasHermes ? 'Hermes 按 API 调用计数' : '', m.requests],
+      ['活跃工作空间', formatNumber(m.active), '', m.active],
+      ['模型与供应商组合', formatNumber(m.models), '', m.models],
+      ['缓存占比', m.cacheRateText, m.cacheAvailable ? `${formatCompact(m.cache)} Token · ${m.cacheCoverageText}` : m.cacheCoverageText, m.cacheRate],
+      ['轮次平均输出速度', data.requestMetrics && data.requestMetrics.scope === 'not_applicable' ? '不适用' : formatSpeed(m), speedNote, formatSpeed(m), '完整轮次输出 Token ÷ 总耗时，含等待、推理和工具执行，非解码速度。']
     ];
     const iconPaths = [
       'M12 3v18M16 7H10a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6H7',
@@ -868,7 +875,7 @@
     ];
     const tiles = cards.map((card, index) => {
       const title = card[1] === '未计价' ? '当前范围暂无可计价的 Token' : card[0].startsWith('预估费用') ? formatCurrencyDetailed(card[3]) : card[0].includes('率') || card[0].includes('占比') ? card[1] : typeof card[3] === 'number' ? formatNumber(card[3]) : card[1];
-      return `<article class="kpi-card" data-metric="${index}"><div class="kpi-label"><span>${htmlEscape(card[0])}</span><span class="kpi-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${iconPaths[index]}"/></svg></span></div><div class="kpi-value" title="${htmlEscape(title)}">${htmlEscape(card[1])}</div><div class="kpi-sub" title="${htmlEscape(card[4] || card[2])}">${htmlEscape(card[2])}</div></article>`;
+      return `<article class="kpi-card" data-metric="${index}"><div class="kpi-label"><span>${htmlEscape(card[0])}</span><span class="kpi-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${iconPaths[index]}"/></svg></span></div><div class="kpi-value" title="${htmlEscape(title)}">${htmlEscape(card[1])}</div>${card[2] ? `<div class="kpi-sub" title="${htmlEscape(card[4] || card[2])}">${htmlEscape(card[2])}</div>` : ''}</article>`;
     });
     $('#kpiGrid').innerHTML = `<div class="kpi-primary">${tiles.slice(0, 4).join('')}</div><div class="kpi-secondary">${tiles.slice(4).join('')}</div>`;
   }
@@ -984,7 +991,7 @@
     const scope = data.requestMetrics || {};
     if (scope.scope === 'not_applicable' || (scope.scope === 'codex_only' && !scope.sample_request_count)) {
       $('#requestMeta').textContent = scope.scope === 'not_applicable' ? '不适用' : '暂无 Codex 请求样本';
-      $('#requestStats').innerHTML = `<p class="panel-description">${htmlEscape(scope.reason)}</p>`;
+      $('#requestStats').innerHTML = `<p class="panel-description">${scope.scope === 'not_applicable' ? 'Hermes 不提供单次请求数据。' : ''}</p>`;
       $('#requestChart').innerHTML = '';
       return;
     }
@@ -994,8 +1001,8 @@
     const inferred = allValues.length ? allValues : [distribution.p50, distribution.p90, distribution.p99].filter(value => value > 0);
     const fallbackPercentile = inferred.length ? inferred[Math.floor(inferred.length / 2)] : 0;
     const percentiles = { p50: distribution.p50 || fallbackPercentile, p90: distribution.p90 || fallbackPercentile, p99: distribution.p99 || fallbackPercentile };
-    $('#requestStats').innerHTML = [['p50', percentiles.p50, '中位请求'], ['p90', percentiles.p90, '90% 请求不超过'], ['p99', percentiles.p99, '极端请求上界']].map(item => `<div class="percentile-card ${item[0]}"><span>${item[0].toUpperCase()} · ${item[2]}</span><strong title="${htmlEscape(formatNumber(item[1]))}">${htmlEscape(formatCompact(item[1]))}</strong></div>`).join('');
-    $('#requestMeta').textContent = (rows.length ? `${formatNumber(rows.reduce((sum, row) => sum + row.count, 0))} 次请求` : '暂无分布') + (scope.reason ? ` · ${scope.reason}` : '');
+    $('#requestStats').innerHTML = [['p50', percentiles.p50, '中位数'], ['p90', percentiles.p90, '90% 请求不超过'], ['p99', percentiles.p99, '99% 请求不超过']].map(item => `<div class="percentile-card ${item[0]}"><span>${item[0].toUpperCase()} · ${item[2]}</span><strong title="${htmlEscape(formatNumber(item[1]))}">${htmlEscape(formatCompact(item[1]))}</strong></div>`).join('');
+    $('#requestMeta').textContent = (rows.length ? `${formatNumber(rows.reduce((sum, row) => sum + row.count, 0))} 次请求` : '暂无分布') + (scope.scope === 'request_sources' ? ' · Codex 和 Antigravity' : scope.scope === 'codex_only' ? ' · 仅 Codex' : '');
     const host = $('#requestChart');
     if (!rows.length) { emptyChart(host, '暂无直方图', percentiles.p50 ? '接口返回了分位数，但还没有直方图分桶。' : '当前筛选范围内没有请求数据。'); return; }
     const width = Math.max(host.clientWidth || 620, 360), height = 246, left = 41, right = 12, top = 44, bottom = 34;
@@ -1117,7 +1124,7 @@
     state.tablePage = Math.min(Math.max(1, state.tablePage), totalPages);
     const pageStart = (state.tablePage - 1) * state.tablePageSize;
     const pageRows = rows.slice(pageStart, pageStart + state.tablePageSize);
-    $('#detailMeta').textContent = rows.length ? `共 ${formatNumber(rows.length)} 条 · 第 ${state.tablePage}/${totalPages} 页` : '无数据';
+    $('#detailMeta').textContent = rows.length ? `共 ${formatNumber(rows.length)} 条` : '无数据';
     $('#tableEmpty').hidden = rows.length > 0;
     tbody.innerHTML = pageRows.map(row => {
       const displayCost = state.costMode === 'before' ? row.costBefore : row.costAfter;
@@ -1131,7 +1138,7 @@
       return `<tr class="usage-summary-row" tabindex="0" role="button" aria-label="查看 ${htmlEscape(row.date)} ${htmlEscape(row.model)} ${htmlEscape(row.provider)} 的请求明细" data-source-kind="${htmlEscape(row.sourceKind || '')}" data-date="${htmlEscape(row.date)}" data-model="${htmlEscape(row.model)}" data-provider="${htmlEscape(row.providerId || row.provider)}" data-workspace="${htmlEscape(row.workspace || '')}"><td>${htmlEscape(row.dateAttribution === 'undated_interval' ? '未分日' : dateLabel(row.date, true))}</td><td><strong title="${htmlEscape(row.model)}">${htmlEscape(row.model)}</strong></td><td><span class="provider-pill" title="${htmlEscape(row.provider)}">${htmlEscape(row.provider)}</span></td><td class="num">${htmlEscape(formatCompact(row.input))}</td><td class="num">${htmlEscape(formatCompact(row.output))}</td><td class="num">${htmlEscape(formatCompact(row.cache))}</td><td class="num">${htmlEscape(formatCompact(row.reasoning))}</td><td class="num"><strong title="${htmlEscape(formatNumber(row.total))}">${htmlEscape(formatCompact(row.total))}</strong></td><td class="num" title="${htmlEscape(pricingTitle)}">${cost}</td><td class="num">${htmlEscape(noTurnSpeed ? '不适用' : formatSpeed(row))}</td><td class="num">${htmlEscape(noTurnSpeed ? '不适用' : formatNumber(row.speedSampleCount))}</td><td class="num">${htmlEscape(formatCompact(row.requests))}</td></tr>`;
     }).join('');
     $('#tablePaginationSummary').textContent = rows.length
-      ? `共 ${formatNumber(rows.length)} 条，每页 ${state.tablePageSize} 条 · 第 ${state.tablePage} / ${totalPages} 页`
+      ? `每页 ${state.tablePageSize} 条 · 第 ${state.tablePage} / ${totalPages} 页`
       : '当前筛选范围内没有记录';
     $('#prevTablePage').disabled = !rows.length || state.tablePage <= 1;
     $('#nextTablePage').disabled = !rows.length || state.tablePage >= totalPages;
@@ -1146,8 +1153,8 @@
     }
     const apiHint = $('#apiHint');
     if (apiHint) apiHint.textContent = data.dailyModelUsage.some(row => row.sourceKind === 'hermes' && /^(?:models\/)?(?:deepseek\/)?deepseek-/i.test(row.model))
-      ? '未配置自定义规则时，DeepSeek 按官方参考价估算；中转站实际扣费可能因折扣/倍率不同而有差异，可在“价格规则”覆盖。'
-      : '公开参考价估算 · 未计价模型不计入费用 · 缓存与推理 Token 为子集';
+      ? 'DeepSeek 默认按官方参考价估算，中转站折扣或倍率可在“价格规则”调整。'
+      : '费用为估算值，不含未计价用量';
     document.body.classList.toggle('hermes-only', Boolean(data.requestMetrics && data.requestMetrics.scope === 'not_applicable'));
     renderFilterOptions(data);
     updateRangeDescription(data);
@@ -1163,9 +1170,9 @@
       const costLabel = pricingStatus.label(row.pricingStatus, `预估 ${formatCurrency(row.cost)}`);
       const share = total ? row.total / total : 0;
       const noTurnSpeed = row.sourceKind === 'hermes' || row.sourceKind === 'antigravity';
-      const speedReason = row.sourceKind === 'hermes' ? 'Hermes 未提供请求边界' : row.sourceKind === 'antigravity' ? 'Antigravity 未提供轮次边界' : `${formatNumber(row.speedSampleCount)} 个完整轮次样本`;
+      const speedReason = row.sourceKind === 'hermes' ? 'Hermes 未提供请求边界' : row.sourceKind === 'antigravity' ? 'Antigravity 未提供轮次边界' : `${formatNumber(row.speedSampleCount)} 个完整轮次`;
       return `<article class="model-stat"><div class="model-stat-heading"><strong>${htmlEscape(row.model)}</strong><span class="provider-pill">${htmlEscape(row.provider)}</span><span class="model-stat-meta">输入 ${formatCompact(row.input)} · 输出 ${formatCompact(row.output)}</span></div><div class="model-stat-volume"><div class="model-stat-value" title="${formatNumber(row.total)} Token">${formatCompact(row.total)} <small>${formatPercent(share)}</small></div><div class="model-stat-bar" aria-hidden="true"><i style="width:${share * 100}%;background:${modelColor(modelKey(row))}"></i></div></div><div class="model-stat-requests"><span class="mobile-column-label">请求</span>${formatNumber(row.requests)}</div><div class="model-stat-cost"><span class="mobile-column-label">预估费用</span>${htmlEscape(costLabel)}</div><div class="model-stat-speed">轮次平均输出速度 ${htmlEscape(noTurnSpeed ? '不适用' : formatSpeed(row))} · ${speedReason}</div></article>`;
-    }).join('') : '<div class="empty-state">当前组合暂无模型用量，可直接切换任一筛选项。</div>';
+    }).join('') : '<div class="empty-state">暂无模型用量</div>';
     enhanceChartTooltips();
     window.dispatchEvent(new CustomEvent('codex-dashboard:render', { detail: { data, state: dashboardSnapshot(), refreshQueries: Boolean(options.refreshQueries) } }));
   }

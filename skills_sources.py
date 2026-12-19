@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import difflib
 import hashlib
 import http.client
@@ -9,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import ssl
 import stat
 import struct
@@ -165,7 +167,7 @@ def _zip_directory(file):
         _fail("unsafe_archive", "ZIP entry count does not match its central directory.")
 
 
-def _unzip(file, target, *, github=False):
+def _unzip(file, target, *, github=False, folders=()):
     # Check the entire namespace and declared sizes before opening any member.
     try:
         _zip_directory(file)
@@ -175,6 +177,10 @@ def _unzip(file, target, *, github=False):
                 _fail("limit", "Archive contains too many entries.")
             paths, entries, total = {}, set(), 0
             skipped = set()
+            # A pinned subdirectory can coexist with other skills that use
+            # symlinks. Only extract trees requested for this checkout. Every
+            # archive entry still participates in path, collision and size checks.
+            selected = [tuple(map(_key, _parts(v))) for v in folders] if github and folders and all(folders) else []
             # GitHub repositories can have unrelated symlinks (e.g. at the repo root).
             # Keep their namespace reserved, but never extract them or omit links within a skill.
             skill_dirs = {tuple(map(_key, info.orig_filename.split("/")[:-1]))
@@ -185,8 +191,12 @@ def _unzip(file, target, *, github=False):
                 parts = _parts(name[:-1] if directory else name)
                 mode = stat.S_IFMT(info.external_attr >> 16)
                 canonical_path = tuple(map(_key, parts))
-                safe_link = (github and not directory and mode == stat.S_IFLNK
-                             and not any(canonical_path[:i] in skill_dirs for i in range(len(parts))))
+                relative = canonical_path[1:]
+                outside = bool(selected) and all(relative[:len(prefix)] != prefix and
+                                                 prefix[:len(relative)] != relative for prefix in selected)
+                safe_link = (github and not directory and mode == stat.S_IFLNK and
+                             (outside or (not selected and not any(canonical_path[:i] in skill_dirs
+                                                                    for i in range(len(parts))))))
                 if ((not safe_link and mode not in (0, stat.S_IFDIR if directory else stat.S_IFREG))
                         or info.external_attr & 0x400 or (directory and info.file_size)
                         or info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
@@ -194,7 +204,7 @@ def _unzip(file, target, *, github=False):
                 if parts in entries:
                     _fail("unsafe_archive", "Archive contains duplicate paths.")
                 entries.add(parts)
-                if safe_link:
+                if safe_link or outside:
                     skipped.add(info)
                 for index in range(1, len(parts) + 1):
                     prefix = parts[:index]
@@ -384,9 +394,54 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+# Reuse public immutable archives for diff previews and confirmed updates.
+# Branch heads are always resolved afresh. Never cache unpacked skill trees.
+_archives = {}
+_archive_lock = threading.Lock()
+
+
+def _expire_archives(now, incoming=0):
+    for url, (expires, size, stream) in list(_archives.items()):
+        if expires <= now or sum(entry[1] for entry in _archives.values()) + incoming > 2 * MAX_ARCHIVE:
+            del _archives[url]
+            stream.close()
+
+
+atexit.register(_expire_archives, float("inf"))
+
+
 def _fetch(url, limit, output=None):
+    if (output is None or limit != MAX_ARCHIVE or
+            not re.fullmatch(r"https://codeload\.github\.com/[\w.-]+/[\w.-]+/zip/[a-f0-9]{40}", url)):
+        return _fetch_network(url, limit, output)
+    with _archive_lock:
+        _expire_archives(time.monotonic())
+        if url in _archives:
+            stream = _archives[url][2]
+            stream.seek(0)
+            shutil.copyfileobj(stream, output, _CHUNK)
+            return None
+    stream = tempfile.TemporaryFile()
+    try:
+        _fetch_network(url, limit, stream)
+        size = stream.tell()
+        stream.seek(0)
+        shutil.copyfileobj(stream, output, _CHUNK)
+        with _archive_lock:
+            if url not in _archives:
+                now = time.monotonic()
+                _expire_archives(now, size)
+                _archives[url] = (now + TICKET_TTL, size, stream)
+                stream = None
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+def _fetch_network(url, limit, output=None):
     hosts = next((group for group in _GROUPS if urlsplit(url).netloc.lower() in group), frozenset())
-    deadline = time.monotonic() + 25
+    archive = urlsplit(url).netloc.lower() == "codeload.github.com"
+    deadline = time.monotonic() + (150 if archive else 25)
     # Use OS/environment routing, including fake-IP DNS, but authenticate the fixed origin with TLS.
     opener = build_opener(ProxyHandler(), HTTPSHandler(context=ssl.create_default_context()), _NoRedirect())
     try:
@@ -397,7 +452,7 @@ def _fetch(url, limit, output=None):
                 _fail("network", "Request timed out.")
             request = Request(url, headers={"User-Agent": "SkillLibrary/1.0", "Accept-Encoding": "identity"})
             try:
-                response = opener.open(request, timeout=min(8, remaining))
+                response = opener.open(request, timeout=min(20 if archive else 8, remaining))
             except HTTPError as exc:
                 response = exc
             with response:
@@ -489,7 +544,7 @@ def _github_checkout(source, work, revision=None):
         _fetch(f"https://codeload.github.com/{repo}/zip/{revision}", MAX_ARCHIVE, dst)
     target = work / "unpacked"
     with archive.open("rb") as file:
-        _unzip(file, target, github=True)
+        _unzip(file, target, github=True, folders=source.get("_folders", (source.get("subdir", ""),)))
     wrappers = list(target.iterdir())
     if len(wrappers) != 1 or not wrappers[0].is_dir():
         _fail("unsafe_archive", "GitHub archive must have one top-level directory.")
@@ -667,6 +722,7 @@ def _preview(lib, op, payload, work):
             _fail("invalid_request", "Expected a .zip or .skill archive.")
         source, filter_slug = {"kind": kind, "path": str(path), "subdir": ""}, ""
     root, revision = _checkout(source, work)
+    hints = (lib.import_hints(root) if op == "local_preview" and lib.agent == "shared" else {})
     start = source["subdir"]
     budget, candidates = MAX_TREE, []
     for directory, inner, _, is_skill in _walk(_subdir(root, start), stop_at_skill=not filter_slug):
@@ -689,6 +745,8 @@ def _preview(lib, op, payload, work):
         candidate_id = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:24]
         candidates.append({"id": candidate_id, "name": name, "description": description,
                            "path": rel or ".", "source": actual_source})
+        if rel in hints:
+            candidates[-1]["github_hint"] = hints[rel]
     preview_id = _keep(lib, "import", (source, revision, {c["id"]: c for c in candidates})) if candidates else None
     return {"preview_id": preview_id, "candidates": candidates}
 
@@ -734,6 +792,9 @@ def _import_selected(lib, payload, work):
         if any(cid not in ticket[2] for cid in ids):
             _fail("invalid_selection", "Selection includes a candidate outside this preview.")
 
+    track = payload.get("track_github", False)
+    if type(track) is not bool or (track and lib.agent != "shared"):
+        _fail("invalid_request", "Invalid tracking option.")
     source, revision, candidates = _claim(lib, payload, "preview_id", "import", validate)
     root, _ = _checkout(source, work, revision)
     staged, budget = [], MAX_TREE
@@ -745,6 +806,10 @@ def _import_selected(lib, payload, work):
         budget -= _size(manifest)
         if _digest(manifest) != actual_source["digest"]:
             _fail("source_changed", "Selected content changed after preview. Preview again.")
+        hint = candidates[cid].get("github_hint")
+        if track and hint:
+            # Keep the local baseline. A CC Switch mapping does not prove a commit.
+            actual_source = dict(hint, digest=actual_source["digest"], origin="cc_switch")
         staged.append((cid, dest, actual_source))
     imported, errors = [], []
     for cid, path, actual_source in staged:
@@ -785,8 +850,8 @@ def _stored(row):
     return dict(source)
 
 
-def _comparison(lib, sid, row, work, *, snapshot=False, checkout=None):
-    source = _stored(row)
+def _comparison(lib, sid, row, work, *, snapshot=False, checkout=None, upstream=None):
+    source = upstream if upstream is not None else _stored(row)
     current = _local_path(str(lib.skill_path(sid)))
     old_path = work / "current" if snapshot else None
     old_text, new_text = {}, {}
@@ -811,6 +876,25 @@ def _locally_modified(row, source, old, old_text, new_text):
 def _check_updates(lib, payload, work):
     rows = _records(lib)
     ids = _ids(payload) if "ids" in payload else list(rows)[:MAX_SELECTION]
+    if lib.agent == "shared":
+        # Group each repository/branch once, releasing its archive before
+        # fetching the next, even if many skills share the same repository.
+        groups = {}
+        for sid in ids:
+            src = rows.get(sid, {}).get("source")
+            src = src if isinstance(src, dict) else {}
+            key = (str(src.get("kind")), str(src.get("url", src.get("path"))), str(src.get("ref")))
+            groups.setdefault(key, []).append(sid)
+        updates = []
+        for members in groups.values():
+            with tempfile.TemporaryDirectory(dir=work) as directory:
+                updates.extend(_check_group(lib, rows, members, Path(directory)))
+    else:
+        updates = _check_group(lib, rows, ids, work)
+    return {"updates": updates, "truncated": "ids" not in payload and len(rows) > MAX_SELECTION}
+
+
+def _check_group(lib, rows, ids, work):
     updates, cache = [], {}
 
     def checkout(source, directory):
@@ -822,7 +906,13 @@ def _check_updates(lib, payload, work):
             if len(cache) >= 4:
                 _fail("limit", "Check at most four distinct archives or GitHub refs per request.")
             try:
-                cache[key] = _checkout(source, directory)
+                grouped = source
+                if kind == "github":
+                    folders = tuple(src.get("subdir", "") for sid in ids
+                                    if isinstance(src := rows.get(sid, {}).get("source"), dict)
+                                    and (src.get("kind"), src.get("url"), src.get("ref")) == key)
+                    grouped = dict(source, _folders=folders)
+                cache[key] = _checkout(grouped, directory)
             except (SourceError, OSError) as exc:
                 cache[key] = exc
         result = cache[key]
@@ -844,7 +934,7 @@ def _check_updates(lib, payload, work):
         except (ValueError, OSError, RuntimeError) as exc:
             item = _error(exc)
             updates.append({"id": sid, "status": "unsupported" if item["code"] == "unsupported" else "error", **item})
-    return {"updates": updates, "truncated": "ids" not in payload and len(rows) > MAX_SELECTION}
+    return updates
 
 
 def _diff_text(root, rel, entry):
@@ -892,11 +982,18 @@ def _changes(old, new, old_path, new_path):
 def _update_preview(lib, payload, work):
     sid = _string(payload, "id", limit=256)
     row = _record(lib, sid)
-    source, incoming, old, old_text, new_text, old_path, new_path = _comparison(lib, sid, row, work, snapshot=True)
+    upstream = None
+    if "github" in payload:
+        if lib.agent != "shared" or not isinstance(payload["github"], dict):
+            _fail("invalid_request", "Only the shared library supports source changes here.")
+        upstream = _github_spec(payload["github"])
+    source, incoming, old, old_text, new_text, old_path, new_path = _comparison(
+        lib, sid, row, work, snapshot=True, upstream=upstream)
     changes, truncated = _changes(old_text, new_text, old_path, new_path)
     base = _digest(old)
-    token = _keep(lib, "update", (sid, source, base, incoming)) if changes else None
-    return {"id": sid, "update_token": token, "local_modified": _locally_modified(row, source, old, old_text, new_text),
+    token = _keep(lib, "update", (sid, row["source"], base, incoming)) if changes or upstream else None
+    modified = bool(row.get("modified")) if upstream else _locally_modified(row, source, old, old_text, new_text)
+    return {"id": sid, "update_token": token, "local_modified": modified, "github": upstream,
             "changes": changes, "truncated": truncated, "revision": incoming.get("revision")}
 
 

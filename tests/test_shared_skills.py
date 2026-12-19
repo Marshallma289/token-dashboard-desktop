@@ -1,4 +1,13 @@
 import os
+import io
+import zipfile
+import stat
+from unittest import skipUnless
+import skills_sources as sources
+import json
+import sqlite3
+from contextlib import closing
+from tests.test_skills_sources import archive_bytes, doc
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -132,3 +141,116 @@ class SharedSkillsTests(TestCase):
         self.assertFalse(self.hermes.exists())
         self.assertEqual((external / 'SKILL.md').read_text(), 'external')
         self.assertTrue(all(not row['installed'] for row in self.lib.state()['skills']))
+
+    def test_cc_switch_opt_in_subdir_mapping_and_six_github_refs(self):
+        cc = self.root / 'ccswitch'
+        folder = cc / 'skills'
+        with closing(sqlite3.connect(cc_db := self.root / 'cc-switch.db')) as db:
+            db.execute('CREATE TABLE skills(directory,repo_owner,repo_name,repo_branch,readme_url,repo_host)')
+            for i in range(8):
+                sid = f'cc-{i}'
+                directory = folder / sid
+                directory.mkdir(parents=True)
+                (directory / 'SKILL.md').write_text(doc(sid))
+                repo = f'repo{i % 6}'
+                url = f'https://github.com/test/{repo}/blob/main/skills/{sid}/SKILL.md'
+                db.execute('INSERT INTO skills VALUES(?,?,?,?,?,?)', (sid, 'test', repo, 'main', url,
+                           'not-github.example' if i == 7 else 'github.com'))
+            db.commit()
+        cc_db.rename(cc / 'cc-switch.db')
+        svc = SkillsService(self.lib.data_dir)
+        def call(op, **payload):
+            return svc.dispatch(dict(agent='shared', op=op, payload=payload))
+        preview = call('local_preview', path=str(folder))
+        candidates = preview['candidates']
+        self.assertEqual(sum('github_hint' in c for c in candidates), 7)
+        result = call('import_selected', preview_id=preview['preview_id'],
+                      ids=[c['id'] for c in candidates], track_github=True)
+        self.assertFalse(result['errors'])
+        rows = {s['id']: s for s in call('state')['skills']}
+        self.assertEqual(rows['cc-7']['source']['kind'], 'local')
+        self.assertEqual(rows['cc-1']['source']['subdir'], 'skills/cc-1')
+        self.assertNotIn('revision', rows['cc-1']['source'])
+        downloads = []
+        def fetch(url, limit, output=None):
+            if '/commits?' in url:
+                return json.dumps([{'sha': 'c' * 40}]).encode()
+            downloads.append(url)
+            output.write(archive_bytes([(f'r/skills/cc-{i}/SKILL.md', doc(f'cc-{i}', 'new'))
+                                        for i in range(7)]))
+        with patch('skills_sources._fetch', side_effect=fetch):
+            updates = call('check_updates', ids=[f'cc-{i}' for i in range(7)])['updates']
+            self.assertEqual(len(downloads), 6)
+            self.assertEqual([u['status'] for u in updates], ['available'] * 7)
+            preview = call('update_preview', id='cc-0')
+            call('apply_update', id='cc-0', confirm=True, update_token=preview['update_token'])
+            self.assertEqual(call('detail', id='cc-0')['skill']['source']['revision'], 'c' * 40)
+        self.assertEqual((folder / 'cc-0/SKILL.md').read_text(), doc('cc-0'))
+
+    def test_manual_repository_change_pins_preview_and_refreshes_targets(self):
+        self.apply(self.change(codex='copy', hermes='auto'))
+        svc = SkillsService(self.lib.data_dir)
+        def call(op, **payload):
+            return svc.dispatch(dict(agent='shared', op=op, payload=payload))
+        head = ['a' * 40]
+        def fetch(url, limit, output=None):
+            if '/commits?' in url:
+                return json.dumps([{'sha': head[0]}]).encode()
+            output.write(archive_bytes([('r/sub/alpha/SKILL.md', doc('alpha', url[-40:]))]))
+        with patch('skills_sources._fetch', side_effect=fetch):
+            preview = call('update_preview', id='alpha', github={
+                'url':'https://github.com/test/repo/blob/main/sub/alpha/SKILL.md'})
+            head[0] = 'b' * 40
+            self.assertTrue(preview['changes'])
+            self.assertTrue((self.codex / 'SKILL.md').read_text().endswith('one'))
+            call('apply_update', id='alpha', confirm=True, update_token=preview['update_token'])
+            self.assertEqual(call('detail', id='alpha')['skill']['source']['revision'], 'a' * 40)
+            self.assertEqual(call('check_updates')['updates'][0]['status'], 'available')
+            for directory in (self.hermes, self.codex):
+                self.assertIn('a' * 40, (directory / 'SKILL.md').read_text())
+            call('rollback', id='alpha', version=1)
+            self.assertTrue((self.hermes / 'SKILL.md').read_text().endswith('one'))
+
+    def test_archive_scope_skips_unrelated_skill_links_but_rejects_selected_ones(self):
+        link = zipfile.ZipInfo('r/other/data')
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        raw = archive_bytes([('r/alpha/SKILL.md', doc('alpha')), ('r/other/SKILL.md', doc('other')),
+                             (link, '../../escape')])
+        sources._unzip(io.BytesIO(raw), self.root / 'ok', github=True, folders=['alpha'])
+        self.assertFalse((self.root / 'ok/r/other').exists())
+        with self.assertRaises(sources.SourceError):
+            sources._unzip(io.BytesIO(raw), self.root / 'bad', github=True, folders=['other'])
+
+    def test_public_archive_cache_is_commit_specific(self):
+        url = 'https://codeload.github.com/test/demo/zip/'
+        def download(address, limit, stream):
+            stream.write(address.encode())
+        self.addCleanup(sources._expire_archives, float('inf'))
+        with patch.object(sources, '_fetch_network', side_effect=download) as fetch:
+            for letter in ('a', 'a', 'b'):
+                output = io.BytesIO()
+                sources._fetch(url + letter * 40, sources.MAX_ARCHIVE, output)
+                self.assertEqual(output.getvalue(), (url + letter * 40).encode())
+            self.assertEqual(fetch.call_count, 2)
+
+    @skipUnless(os.name == 'nt', 'Windows transient file locks')
+    def test_transient_rename_lock_retries_without_overwrite(self):
+        import skills_core
+        source, target = self.root / 'old', self.root / 'new'
+        source.mkdir()
+        original = os.rename
+        attempts = []
+        def rename(a, b):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise PermissionError(13, 'locked', str(a), 5)
+            original(a, b)
+        with patch.object(os, 'rename', side_effect=rename):
+            skills_core.rename_new(source, target)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(target.is_dir())
+        source.mkdir()
+        with self.assertRaises(OSError):
+            skills_core.rename_new(source, target)
+        self.assertTrue(source.is_dir())

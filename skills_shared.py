@@ -1,8 +1,9 @@
 """One local skill version, distributed to independently owned agent directories."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import os
+import sqlite3
 from pathlib import Path
 
 from skills_core import (
@@ -96,6 +97,49 @@ class SharedLibrary(SkillLibrary):
             if conflict:
                 status, path = 'external', Path(conflict)
         return {'status': status, 'path': str(path), 'managed': bool(old)}
+
+    @staticmethod
+    def import_hints(root):
+        """Only suggest mappings backed by an explicit CC Switch skill URL."""
+        from skills_sources import _github_spec
+
+        root = absolute(root)
+        if root.name.casefold() != 'skills':
+            return {}
+        folder = Path.home() / '.cc-switch' if root == Path.home() / '.agents' / 'skills' else root.parent
+        db = folder / 'cc-switch.db'
+        try:
+            plain(db, file=True)
+            for suffix in ('-shm', '-wal', '-journal'):
+                plain(db.with_name(db.name + suffix), file=True, missing=True)
+            with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as conn:
+                conn.execute('PRAGMA query_only=ON')
+                conn.execute('PRAGMA trusted_schema=OFF')
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='skills' AND type='table'").fetchone():
+                    return {}
+                fields = {r[1] for r in conn.execute('PRAGMA table_info(skills)')}
+                query = 'SELECT directory,repo_owner,repo_name,repo_branch,readme_url FROM skills'
+                if 'repo_host' in fields:
+                    query += " WHERE repo_host IS NULL OR lower(repo_host) = 'github.com'"
+                rows = conn.execute(query + ' LIMIT 4096').fetchall()
+        except (sqlite3.Error, OSError, SkillError):
+            return {}
+        hints = {}
+        for directory, owner, repo, branch, readme in rows:
+            if not all(isinstance(v, str) and v for v in (directory, owner, repo, branch, readme)):
+                continue
+            try:
+                component(directory)
+                url = f'https://github.com/{owner}/{repo}'
+                expected = _github_spec({'url': url, 'ref': branch})
+                actual = _github_spec({'url': readme})
+                if (not readme.endswith('/SKILL.md') or '/blob/' not in readme or
+                        actual['url'] != expected['url'] or actual['ref'] != branch):
+                    continue
+                hints[directory] = actual if directory not in hints else None
+            except ValueError:
+                continue
+        return {k: v for k, v in hints.items() if v}
 
     def _sources(self, inventory):
         # Reading a link's destination string is enough to suggest a CC Switch

@@ -381,9 +381,14 @@ class SkillsService:
         # Source discovery can block on public network requests. The library
         # snapshots its state separately, and confirmation rechecks local bytes
         # and the previous association inside the write transaction.
-        if op == "github_discover":
+        if op == "github_discover" or (agent == "shared" and op in {"check_updates", "update_preview"}):
             try:
-                return self._dispatch(agent, op, payload)
+                result = self._dispatch(agent, op, payload)
+                if isinstance(result, dict) and result.get("ok") is False:
+                    raise InvalidSkillsRequest(_public_error(op, result.get("code")))
+                return result
+            except InvalidSkillsRequest:
+                raise
             except (ValueError, OSError) as error:
                 raise InvalidSkillsRequest(_public_error(op, getattr(error, "code", None))) from None
 

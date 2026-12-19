@@ -1014,3 +1014,5 @@ html { scrollbar-color: var(--border-strong) transparent; }
   .shared-cell { min-width: 65px; font-size: 12px; }
   .shared-grid td:last-child { padding-right: 6px; }
 }
+.shared-origin { display: block; padding: 2px 0; margin-top: 2px; border: 0; background: transparent; color: var(--accent-strong); font-size: 12px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.shared-origin:hover { text-decoration: underline; }

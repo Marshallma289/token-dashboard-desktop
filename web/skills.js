@@ -216,7 +216,7 @@
       if (ws.tag && ws.tag !== '__untagged' && options.tags.includes(ws.tag) && !tagsOf(skill).includes(ws.tag)) return false;
       if (ws.view === 'library' && ws.filter === 'available' && isInstalled(skill)) return false;
       if (ws.view === 'library' && ws.filter === 'updates' && !hasUpdate(ws, skill)) return false;
-      return !query || [idOf(skill), nameOf(skill), text(skill.description), descriptionOf(ws, skill), sourceLabel(sourceOf(skill)), ...tagsOf(skill)].some(value => value.toLocaleLowerCase().includes(query));
+      return !query || [idOf(skill), nameOf(skill), text(skill.source?.url), text(skill.source?.subdir), text(skill.description), descriptionOf(ws, skill), sourceLabel(sourceOf(skill)), ...tagsOf(skill)].some(value => value.toLocaleLowerCase().includes(query));
     }) };
   }
   const hasUpdate = (ws, skill) => ws.updates.get(idOf(skill))?.status === 'available' || (!ws.updates.has(idOf(skill)) && skill.update_available === true);
@@ -270,6 +270,18 @@
       <div class="skills-actions">${sources.map((s, i) => btn(`从 ${agents[s.name] || s.name} 导入`, 'shared-source', { value: String(i), title: s.path, glyph: 'download' })).join('')}${ws.data.discovered?.length ? btn('发现本机技能 · ' + ws.data.discovered.length, 'shared-discover') : ''}${btn('查看目录', 'shared-paths')}</div></div>`;
   }
 
+  const githubLabel = source => `${text(source.url).replace('https://github.com/', '')} · ${source.ref || '默认分支'} · ${source.subdir || '根目录'}`;
+  function sharedOrigin(ws, skill) {
+    const source = skill.source;
+    const tracked = source?.kind === 'github';
+    const status = ws.updates.get(idOf(skill));
+    const label = tracked ? text(source.url).replace('https://github.com/', '') : '关联 GitHub';
+    const hint = tracked ? githubLabel(source) + (source.revision ? ' · ' + source.revision : ' · 本地基线') : '填写仓库或查找 GitHub 来源';
+    const result = { unchanged: '已是最新', available: '可更新', error: '检查失败' }[status?.status];
+    return `<button class="shared-origin" type="button" data-skill-action="github-source-manual" data-value="${esc(idOf(skill))}" title="${esc(hint)}">${esc(label)}</button>
+      <small>v${esc(skill.version)}${tracked ? ' · ' + esc(text(source.revision).slice(0, 7) || '本地基线') : ' · ' + esc(sourceLabel(sourceOf(skill)))}${skill.modified ? ' · 库内有改动' : result ? ' · ' + result : ''}</small>`;
+  }
+
   function sharedGrid(ws, items) {
     const headers = targetKeys.map(a => `<th scope="col" title="${esc(ws.data.agents[a].root)}">${targetNames[a]}</th>`).join('');
     const rows = items.map(skill => {
@@ -284,7 +296,7 @@
       }).join('');
       return `<tr><th scope="row"><div class="shared-name"><input type="checkbox" data-skill-selection="${esc(id)}" aria-label="选择 ${esc(title)}" ${ws.selection.has(id) ? 'checked' : ''}>
         <div><button type="button" class="skills-title-btn" data-skill-action="detail" data-value="${esc(id)}" title="${esc(skill.description)}">${esc(title)}</button>
-        <small>${esc(sourceLabel(sourceOf(skill)))} · v${esc(skill.version)}${skill.modified ? ' · 库内有改动' : ''}</small></div></div></th>${cells}
+        ${sharedOrigin(ws, skill)}</div></div></th>${cells}
         <td>${hasUpdate(ws, skill) ? btn('可更新', 'update', { value: id, tone: 'warning' }) : btn('管理', 'shared-edit', { value: id })}</td></tr>`;
     }).join('');
     return `<div class="shared-scroll" tabindex="0" role="region" aria-label="跨工具技能列表"><table class="shared-grid"><thead><tr><th scope="col">技能</th>${headers}<th scope="col">操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -341,7 +353,7 @@
       <label class="skills-visually-hidden" for="skillsSource">技能来源</label><select id="skillsSource">${option('', '全部来源', ws.source)}${results.sources.map(source => option(source, sourceLabel(source), ws.source)).join('')}</select>
       <label class="skills-visually-hidden" for="skillsTag">技能标签</label><select id="skillsTag">${option('', '全部标签', ws.tag)}${option('__untagged', '无标签', ws.tag)}${results.tags.map(value => option(value, value, ws.tag)).join('')}</select>
       ${ws.view === 'library' ? `<label class="skills-visually-hidden" for="skillsFilter">安装和更新状态</label><select id="skillsFilter">${option('all', '全部状态', ws.filter)}${option('available', '未安装', ws.filter)}${option('updates', '可更新', ws.filter)}</select>` : ''}
-      ${ws.view === 'library' ? btn('检查更新', 'check-updates', { glyph: 'refresh', disabled: !!ws.busy || !ws.data.skills.some(item => !isExternal(item)) }) : ''}
+      ${ws.view === 'library' ? btn(ws.agent === 'shared' && ws.selection.size ? '检查所选更新' : '检查更新', 'check-updates', { glyph: 'refresh', disabled: !!ws.busy || !ws.data.skills.some(item => !isExternal(item)) }) : ''}
     </div>
     ${missing.length ? `<details class="skills-document"><summary>${missing.length} 个目录缺少 SKILL.md</summary><ul class="skills-records">${missing.map(path => `<li><code>${esc(path)}</code></li>`).join('')}</ul></details>` : ''}
     ${ws.view !== 'external' && ws.agent !== 'shared' ? presets(ws) : ''}
@@ -375,6 +387,8 @@
     if (!toolbar) return;
     const previous = toolbar.contains(document.activeElement) ? document.activeElement : null;
     toolbar.innerHTML = batchControls(ws, getResults(ws).items);
+    const check = host.querySelector('[data-skill-action="check-updates"] span');
+    if (check && ws.agent === 'shared') check.textContent = ws.selection.size ? '检查所选更新' : '检查更新';
     host.querySelectorAll('[data-skill-selection]').forEach(input => { input.checked = ws.selection.has(input.dataset.skillSelection); });
     if (previous) (focusKey(previous) || toolbar.querySelector('button'))?.focus({ preventScroll: true });
     say(`已选择 ${ws.selection.size} 项技能。`);
@@ -619,12 +633,14 @@
       return;
     }
     if (!result?.preview_id) throw new Error('技能服务未返回有效的导入预览。');
-    const rows = candidates.map((item, index) => `<label class="skills-check-row"><input name="candidate" type="checkbox" value="${index}"><span><strong>${esc(nameOf(item))}</strong><small${descriptionAttr(ws, item)}>${esc(descriptionOf(ws, item) || item.path || '')}</small>${item.path && item.description ? `<small>${esc(item.path)}</small>` : ''}</span></label>`).join('');
-    showModal(title, `<div class="skills-section-head"><p>发现 ${candidates.length} 项技能</p>${btn('全选', 'select-all', { value: 'candidate' })}</div><div class="skills-check-list">${rows}</div>`, {
+    const anchored = candidates.filter(item => item.github_hint).length;
+    const track = anchored ? `<label class="skills-check-row"><input name="track" type="checkbox" checked><span><strong>同时绑定 CC Switch 记录的 GitHub 来源（${anchored} 项）</strong><small>导入保留本地版本。点击检查更新时才访问 GitHub。</small></span></label>` : '';
+    const rows = candidates.map((item, index) => `<label class="skills-check-row"><input name="candidate" type="checkbox" value="${index}"><span><strong>${esc(nameOf(item))}</strong>${item.github_hint ? `<small>GitHub · ${esc(githubLabel(item.github_hint))}</small>` : ''}<small${descriptionAttr(ws, item)}>${esc(descriptionOf(ws, item) || item.path || '')}</small>${item.path && item.description ? `<small>${esc(item.path)}</small>` : ''}</span></label>`).join('');
+    showModal(title, `${track}<div class="skills-section-head"><p>发现 ${candidates.length} 项技能</p>${btn('全选', 'select-all', { value: 'candidate' })}</div><div class="skills-check-list">${rows}</div>`, {
       label: '导入所选技能', submit: async form => {
         const ids = form.getAll('candidate').map(index => idOf(candidates[Number(index)])).filter(Boolean);
         if (!ids.length) throw new Error('请至少选择一项技能。');
-        const imported = await change(ws, 'import_selected', { preview_id: result.preview_id, ids }, data => {
+        const imported = await change(ws, 'import_selected', { preview_id: result.preview_id, ids, ...(form.has('track') ? { track_github: true } : {}) }, data => {
           const added = list(data?.imported);
           ws.lastImport = added.map(item => idOf(item.skill) || idOf(item)).filter(Boolean);
           const status = added.length && added.every(item => item.skill?.installed === false)
@@ -736,12 +752,25 @@
         else showModal(title, `<p>安装记录中没有可用的 GitHub 来源。</p>${btn('手动从 GitHub 导入', 'import-mode', { value: 'github' })}`);
         return;
       }
-      showModal(title, `<p>关联时会核对库内文件与所选 GitHub 版本。</p>
+      const shared = ws.agent === 'shared';
+      const bound = skill.source?.kind === 'github';
+      const controls = shared ? `<div class="skills-actions">${bound ? btn('检查此技能更新', 'update', { value: id }) : btn('查找 GitHub 来源', 'github-source', { value: id })}</div>
+        <p>${bound ? '当前来源 · ' + esc(githubLabel(skill.source)) : '可粘贴仓库、子目录或 SKILL.md 的公开 GitHub 链接。'}${bound ? '<br>当前版本 · ' + esc(skill.source.revision || '本地基线，尚未核实对应提交') : ''}</p>
+        <p>提交后先比较文件。仅在确认后绑定指定版本并应用差异，原版本可回滚。</p>` : '<p>关联时会核对库内文件与所选 GitHub 版本。</p>';
+      showModal(title, `${controls}
         ${field('GitHub 仓库或技能链接', 'url', { value: source?.url, hint: 'https://github.com/owner/repo', required: true })}
         <div class="skills-form-columns">${field('分支或标签（可选）', 'ref', { value: source?.ref })}${field('子目录（可选）', 'subdir', { value: source?.subdir })}</div>`, {
-        label: '核对并关联', submit: form => {
+        label: shared ? '比较并预览' : '核对并关联', submit: form => {
           const payload = { id, url: fieldValue(form, 'url') };
           for (const key of ['ref', 'subdir']) if (fieldValue(form, key)) payload[key] = fieldValue(form, key);
+          if (shared) {
+            const { id: _, ...github } = payload;
+            if (/^https:\/\/github\.com\/[^/]+\/[^/]+\/(tree|blob)\//.test(github.url)) {
+              delete github.ref;
+              delete github.subdir;
+            }
+            return showUpdate(ws, skill, github);
+          }
           return change(ws, 'github_link', payload, '已关联 GitHub 来源。');
         }
       });
@@ -768,30 +797,35 @@
     ws.notice = ws.error = '';
     paint(ws);
     try {
-      const result = await request(ws.agent, 'check_updates');
+      const subset = ws.agent === 'shared' && ws.selection.size ? [...ws.selection] : null;
+      if (subset && subset.length > 100) throw new Error('每次最多检查 100 项，请缩小选择范围。');
+      const result = await request(ws.agent, 'check_updates', subset ? { ids: subset } : {});
       const updates = list(result?.updates ?? result);
-      ws.updates = new Map(updates.map(item => [idOf(item), item]));
+      if (!subset) ws.updates.clear();
+      for (const item of updates) ws.updates.set(idOf(item), item);
       ws.notice = `已检查 ${updates.length} 项：${updates.filter(item => item.status === 'available').length} 项可更新，${updates.filter(item => item.status === 'unsupported').length} 项没有可核对的更新来源。${result?.truncated ? '本次未覆盖全部技能。' : ''}`;
       const errors = updates.filter(item => item.status === 'error');
       if (errors.length) ws.error = `检查失败（${errors.length} 项）：${errors.map(item => `${idOf(item)}：${apiMessage(item.error ?? item)}`).join('；')}`;
     } catch (error) { ws.error = error.message; }
     finally { ws.busy = ''; paint(ws); }
   }
-  function showUpdate(ws, skill) {
+  function showUpdate(ws, skill, github = null) {
     const id = idOf(skill);
     const title = `${nameOf(skill)} · 更新预览`;
-    modalRead(ws, title, async stillOpen => {
-      const result = await request(ws.agent, 'update_preview', { id });
+    return modalRead(ws, title, async stillOpen => {
+      const result = await request(ws.agent, 'update_preview', github ? { id, github } : { id });
       if (!stillOpen()) return;
       const changes = list(result?.changes);
       const statuses = { added: '新增', modified: '修改', deleted: '删除' };
-      const body = `${ws.agent === 'shared' && isInstalled(skill) ? '<p>应用更新会同步到所有已启用的受管安装。</p>' : ''}<p>${changes.length ? `${changes.length} 个文件有变更` : '没有实质内容变更。'}</p>
+      const repo = result.github || (skill.source?.kind === 'github' ? skill.source : null);
+      const binding = !!github;
+      const body = `${repo ? '<p>GitHub · ' + esc(githubLabel(repo)) + '</p>' : ''}${ws.agent === 'shared' && isInstalled(skill) ? '<p>应用更新会同步到所有已启用的受管安装。</p>' : ''}<p>${changes.length ? `${changes.length} 个文件有变更` : '没有实质内容变更。'}</p>
         ${result?.revision ? `<p class="skills-muted">来源提交 <code>${esc(text(result.revision).slice(0, 12))}</code></p>` : ''}
         ${result?.local_modified ? note('已保留本地改动。请先导出现有副本或核对差异，再决定如何处理。', 'alert') : ''}
         ${result?.truncated ? note('预览已截断，部分差异未展示。') : ''}<div class="skills-diff">${changes.map(item => `<details class="skills-document"><summary>${esc(statuses[item.status] || item.status)} · ${esc(item.path)}</summary><pre>${esc(text(item.diff) || (item.binary ? '二进制文件' : '未展示差异'))}</pre></details>`).join('')}</div>
         ${result?.local_modified ? `<div class="skills-actions">${btn('导出本地副本', 'export', { value: id, glyph: 'download' })}</div>` : ''}`;
-      showModal(title, body, result?.update_token && !result.local_modified ? { label: '应用更新', submit: async () => {
-        await change(ws, 'apply_update', { id, update_token: result.update_token, confirm: true }, '已应用更新。');
+      showModal(title, body, result?.update_token && !result.local_modified ? { label: binding ? (changes.length ? '确认绑定并更新' : '确认绑定') : '应用更新', submit: async () => {
+        await change(ws, 'apply_update', { id, update_token: result.update_token, confirm: true }, binding ? '已绑定 GitHub 来源并记录提交。' : '已应用更新。');
         ws.updates.delete(id);
         paint(ws);
       } } : {});

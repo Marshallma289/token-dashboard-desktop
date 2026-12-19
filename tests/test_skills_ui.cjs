@@ -174,6 +174,26 @@ async function main() {
     await dialog.waitFor({ state: 'hidden' });
     const matrix = ws.locator('.shared-grid');
     await wait(matrix);
+    await matrix.locator('.shared-origin').first().click();
+    await dialog.locator('input[name=url]').fill('https://github.com/example/repo/tree/main/skills/alpha');
+    const previewFixture = async route => {
+      const { op, payload } = route.request().postDataJSON();
+      if (op !== 'update_preview') return route.fallback();
+      assert.equal(payload.github.url, 'https://github.com/example/repo/tree/main/skills/alpha');
+      return route.fulfill({ json: { ok: true, result: {
+        github: { url: 'https://github.com/example/repo', ref: 'main', subdir: 'skills/alpha' },
+        revision: 'a'.repeat(40), update_token: 'fixture', changes: [{ status: 'modified', path: 'SKILL.md', diff: '<script>unsafe</script>' }]
+      } } });
+    };
+    await page.route('**/api/skills', previewFixture);
+    await dialog.getByRole('button', { name: '比较并预览' }).click();
+    await wait(dialog.getByRole('button', { name: '确认绑定并更新' }));
+    await wait(dialog.getByText('GitHub · example/repo · main · skills/alpha'));
+    assert.equal(await dialog.locator('script').count(), 0);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    await page.unroute('**/api/skills', previewFixture);
+    assert.equal(calls.filter(call => call.op === 'apply_update').length, 0);
     assert.equal(await matrix.locator('tbody tr').count(), 2);
     assert.ok(await matrix.getByRole('button', { name: 'catalog-beta · Codex · 外部' }).isDisabled());
     await ws.getByRole('button', { name: '全选结果' }).click();

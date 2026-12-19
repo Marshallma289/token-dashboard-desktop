@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 
@@ -192,8 +193,21 @@ def rename_new(source, target):
     plain(source.parent)
     plain(target.parent)
     if os.name == 'nt':
-        os.rename(source, target)
-        return
+        # Newly written trees can be briefly locked by a Windows file scanner.
+        # Retry only while both parents and the original entry are unchanged.
+        stamp = identity(source.lstat())
+        parents = identity(source.parent.lstat()), identity(target.parent.lstat())
+        for delay in (0, .05, .15, .35, .75):
+            if delay:
+                time.sleep(delay)
+                require((identity(plain(source.parent)), identity(plain(target.parent))) == parents
+                        and identity(info(source)) == stamp, 'modified', 'Staging path changed')
+            try:
+                os.rename(source, target)
+                return
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32, 33) or delay == .75 or info(target) is not None:
+                    raise
     libc = ctypes.CDLL(None, use_errno=True)
     old, new = os.fsencode(source), os.fsencode(target)
     if sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):

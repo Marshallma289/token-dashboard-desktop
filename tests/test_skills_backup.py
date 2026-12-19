@@ -250,7 +250,9 @@ class GitTests(unittest.TestCase):
             self.success(lib, "sync_connect", remote_url=str(self.remote), confirm=True)
 
     def git(self, *args):
-        return subprocess.run([shutil.which("git"), *args], cwd=self.root, check=True,
+        # Windows patch.dict restoration can drop empty GIT_CONFIG_VALUE_n
+        # entries from the native environment. Pass the intact Python mapping.
+        return subprocess.run([shutil.which("git"), *args], cwd=self.root, check=True, env=os.environ.copy(),
                               capture_output=True).stdout.decode().strip()
 
     def remote_head(self):

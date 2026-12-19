@@ -10,7 +10,7 @@ platform_imports = ['webview.platforms.cocoa'] if is_macos else [
 icon_path = 'assets/app-icon.icns' if is_macos else 'assets/app-icon.ico'
 version = Path('VERSION').read_text(encoding='utf-8').strip()
 skills_server_modules = [
-    'skills_core', 'skills_sources', 'skills_backup', 'skills_github',
+    'skills_core', 'skills_shared', 'skills_sources', 'skills_backup', 'skills_github',
     'skills_autosync', 'skills_upstream', 'skills_translation',
 ]
 

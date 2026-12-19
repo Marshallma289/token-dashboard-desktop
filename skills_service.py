@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 _locks = WeakValueDictionary()
 _locks_guard = threading.Lock()
-AGENTS = ("codex", "hermes", "antigravity")
+AGENTS = ("codex", "hermes", "antigravity", "shared")
 MAX_BODY = 1024 * 1024
 ACTIVITY_LIMIT = 500
 _ACTIVITY_BYTES = 128 * 1024
@@ -34,7 +34,7 @@ _CORE_OPS = frozenset({"detail", "history", "root", "install", "disable", "delet
                        "update", "preset_save", "preset_apply", "preset_delete"})
 _READ_OPS = frozenset({"state", "detail", "history", "backup_list", "sync_status", "activity", "activity_export",
                        "autosync_status", "github_source", "github_discover", "skill_automation"})
-OPS = (_CORE_OPS | _SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | _AUTOSYNC_OPS |
+OPS = {"distribute"} | (_CORE_OPS | _SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | _AUTOSYNC_OPS |
        _AUTOMATION_OPS | _READ_OPS | {"install_manager"})
 _AUDITED_OPS = OPS - _READ_OPS - {"local_preview", "archive_preview", "github_preview", "market",
                                   "check_updates", "update_preview", "github_status", "translate_descriptions"}
@@ -49,6 +49,8 @@ _DISPLAY_NAME = re.compile(r"\w[\w .-]{0,119}\Z")
 # Only these trusted codes are used to select public text. Neither str(error)
 # nor structured details from handlers are safe to serialize indiscriminately.
 _PUBLIC_ERRORS = {
+    "shared_conflict": "目标目录已有同名技能或受保护文件。请刷新并核对安装位置。",
+    "shared_stale": "技能版本、目录或部署状态已变化，请刷新后重试。",
     "unsafe_path": "Choose a regular local path without links, network drives, or device names.",
     "unsafe_root": "Choose an independent local skill root outside protected directories.",
     "invalid_input": "Check the selected skill and enter a valid local path where requested.",
@@ -299,6 +301,7 @@ def _record_activity(data_dir: Path, agent: str, op: str, result: str) -> None:
 def check_dependencies() -> None:
     """Check frozen imports without accessing a live skills workspace."""
     from skills_core import SkillLibrary
+    from skills_shared import SharedLibrary
     from skills_sources import handle as handle_sources
     from skills_backup import handle as handle_backup
     from skills_github import handle as handle_github, credential_helper
@@ -307,7 +310,7 @@ def check_dependencies() -> None:
     from skills_upstream import UpstreamWorker
 
     if autosync_ops != _AUTOSYNC_OPS or not all(callable(value) for value in (
-            SkillLibrary, handle_sources, handle_backup, handle_github, credential_helper, get_autosync,
+            SkillLibrary, SharedLibrary, handle_sources, handle_backup, handle_github, credential_helper, get_autosync,
             AutoSyncManager.action, AutoSyncManager.start, AutoSyncManager.stop, TranslationCache.translate,
             UpstreamWorker.start, UpstreamWorker.stop)):
         raise RuntimeError("Invalid skills module interfaces")
@@ -353,6 +356,15 @@ class SkillsService:
             raise InvalidSkillsRequest("invalid_operation")
         if not isinstance(payload, dict) or (op in {"state", "activity", "activity_export"} and payload):
             raise InvalidSkillsRequest("invalid_payload")
+
+        if agent == "shared":
+            if op not in (_SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | {
+                    "state", "distribute", "detail", "history", "rollback", "delete", "tags",
+                    "github_source", "github_link", "github_discover", "github_link_discovered",
+                    "activity", "activity_export"}):
+                raise InvalidSkillsRequest("invalid_operation")
+        elif op == "distribute":
+            raise InvalidSkillsRequest("invalid_operation")
 
         if op == "translate_descriptions":
             from skills_core import SkillLibrary
@@ -415,7 +427,11 @@ class SkillsService:
 
         from skills_core import SkillLibrary
 
-        lib = SkillLibrary(self.data_dir, agent)
+        if agent == "shared":
+            from skills_shared import SharedLibrary
+            lib = SharedLibrary(self.data_dir)
+        else:
+            lib = SkillLibrary(self.data_dir, agent)
         if op == "state":
             return lib.state()
         if op == "skill_automation":

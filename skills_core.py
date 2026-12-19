@@ -19,6 +19,7 @@ from uuid import uuid4
 
 
 AGENTS = ('codex', 'hermes', 'antigravity')
+TARGETS = (*AGENTS, 'claude', 'gemini', 'opencode')
 EXTERNAL = 'external:'
 MAX_DOC = 2 * 1024 * 1024
 _DEVICE = re.compile(r'^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])$', re.I)
@@ -319,8 +320,10 @@ class SkillLibrary:
     return a skill record or raise. The agent selection never comes from payloads.
     """
 
+    workspace_ids = AGENTS
+
     def __init__(self, data_dir, agent):
-        require(agent in AGENTS, 'invalid_agent', 'Agent must be codex, hermes, or antigravity')
+        require(agent in self.workspace_ids, 'invalid_agent', 'Agent must be codex, hermes, or antigravity')
         self.data_dir = absolute(data_dir)
         self.agent = agent
         self._base = self.data_dir / 'skills-library'
@@ -332,6 +335,12 @@ class SkillLibrary:
 
     @staticmethod
     def _default(agent):
+        if agent == 'claude':
+            return absolute(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'skills'
+        if agent == 'opencode':
+            return absolute(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'opencode' / 'skills'
+        if agent == 'gemini':
+            return SkillLibrary._gemini_home() / 'skills'
         if agent == 'antigravity':
             custom = os.environ.get('ANTIGRAVITY_SKILLS_HOME')
             if custom:
@@ -339,12 +348,28 @@ class SkillLibrary:
             config_home = os.environ.get('GEMINI_CONFIG_HOME')
             if config_home:
                 return absolute(config_home) / 'skills'
-            return absolute(Path.home() / '.gemini' / 'config') / 'skills'
+            return SkillLibrary._gemini_home() / 'config' / 'skills'
         return absolute(os.environ.get(f'{agent.upper()}_HOME') or Path.home() / f'.{agent}') / 'skills'
+
+    @staticmethod
+    def _gemini_home():
+        # A relocated Windows profile may use a junction for .gemini itself.
+        # Pin its physical location. Never resolve an individual skill or skills root.
+        home = absolute(Path.home() / '.gemini')
+        if os.name == 'nt' and getattr(home, 'is_junction', lambda: False)():
+            try:
+                physical = absolute(home.resolve(strict=True))
+                if physical.name.casefold() == '.gemini':
+                    return physical
+            except (OSError, SkillError):
+                pass  # Fall back to the normal plain-path rejection for this target.
+        return home
 
     @staticmethod
     def _default_home_skills(agent):
         home = absolute(Path.home())
+        if agent == 'opencode':
+            return home / '.config' / 'opencode' / 'skills'
         if agent == 'antigravity':
             return home / '.gemini' / 'config' / 'skills'
         return home / f'.{agent}' / 'skills'
@@ -371,11 +396,15 @@ class SkillLibrary:
             if data is None:
                 data = {'library_id': str(uuid4()), 'root': None, 'skills': {}, 'presets': {}}
             peer_roots = []
-            for other in AGENTS:
+            txn.workspaces = {}
+            for other in (*AGENTS, 'shared'):
                 if other == self.agent:
                     continue
                 peer = conn.execute('SELECT data FROM agent_state WHERE agent=?', (other,)).fetchone()
                 peer_data = json.loads(peer[0]) if peer else None
+                txn.workspaces[other] = peer_data or {}
+                if other == 'shared':
+                    continue
                 peer_root = None if not peer_data else peer_data['root'] or next((
                     rec['deploy']['root'] for rec in peer_data['skills'].values() if rec['deploy']), None)
                 if peer_root:
@@ -406,10 +435,10 @@ class SkillLibrary:
         deployed = next((rec['deploy']['root'] for rec in data['skills'].values() if rec['deploy']), None)
         return self._checked_root(data['root'] or deployed or self._default(self.agent), peer_roots)
 
-    def _checked_root(self, value, peer_roots):
+    def _checked_root(self, value, peer_roots, *, target_agent=None):
         root = absolute(value)
         home = absolute(Path.home())
-        others = [agent for agent in AGENTS if agent != self.agent]
+        others = [agent for agent in TARGETS if agent != (target_agent or self.agent)]
         forbidden = [
             self._base,
             *(self._default(other) for other in others),
@@ -420,7 +449,7 @@ class SkillLibrary:
                 forbidden.append(absolute(peer_root))
         require(root != Path(root.anchor) and not inside(home, root)
                 and not any(overlap(root, path) for path in forbidden)
-                and not any(inside(self._default(agent).parent, root) for agent in AGENTS),
+                and not any(inside(self._default(agent).parent, root) for agent in TARGETS),
                 'unsafe_root', f'Root overlaps a home, another library, or another agent: {root}')
         for var in ('SystemRoot', 'ProgramFiles', 'ProgramFiles(x86)') if os.name == 'nt' else ():
             if os.environ.get(var):
@@ -853,6 +882,10 @@ class SkillLibrary:
             require(all(not rec['deploy'] or key(new) == key(Path(rec['deploy']['root']))
                         for rec in data['skills'].values()), 'deployments_active',
                     'Disable managed deployments before changing the root')
+            shared = txn.workspaces['shared'].get('skills', {})
+            require(all(key(new) == key(Path(deploy['root'])) for rec in shared.values()
+                        if (deploy := rec.get('targets', {}).get(self.agent))), 'deployments_active',
+                    'Disable shared deployments before changing the root')
             data['root'] = None if selected is None else str(new)
             return {'root': str(new), 'state': self._state(data, new)}
         root = self._root(data, peer)
@@ -1054,7 +1087,7 @@ class SkillLibrary:
                     if rec['deleted']:
                         continue
                     self._verify_tree(self._files / skill_id, rec['digest'], rec['identity'])
-                    require(not rec['deploy'] or hashes.get(skill_id) == rec['digest'], 'deployments_active',
+                    require(not (rec['deploy'] or rec.get('targets')) or hashes.get(skill_id) == rec['digest'], 'deployments_active',
                             f'Disable {skill_id} before replacing it from a snapshot')
                     if skill_id not in staged:
                         self._remove(data, root, txn, rec)

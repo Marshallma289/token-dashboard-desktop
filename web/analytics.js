@@ -768,6 +768,7 @@
       const value = breakdown[key];
       if (value !== undefined && value !== null && Number.isFinite(Number(value))) rows.push([`折扣前费用拆分 · ${label}`, currencyExact(value)]);
     });
+    if (request.source_kind === 'codex' && rateSnapshot.note) rows.push(['计价说明', rateSnapshot.note]);
     if (request.source_kind === 'antigravity') {
       rows.unshift(['记录类型', 'Antigravity 单次模型请求'], ['费用说明', rateSnapshot.note]);
     }
@@ -952,7 +953,12 @@
     if (storage.snapshots != null) storageFacts.push(`历史快照：${number(storage.snapshots)} 条`);
     if (storageFacts.length) $('#diagnosticsRoots').insertAdjacentHTML('beforeend', `<p class="analytics-muted">${storageFacts.map(esc).join(' · ')}</p>`);
     const unpriced = Array.isArray(body.unpriced_models) ? body.unpriced_models : [];
-    $('#unpricedModels').innerHTML = unpriced.length ? `<h3>未计价模型</h3><ul>${unpriced.map(item => `<li>${esc(typeof item === 'string' ? item : get(item, 'model', 'name'))}</li>`).join('')}</ul>` : '<p class="analytics-muted">当前没有未计价模型。</p>';
+    $('#unpricedModels').innerHTML = unpriced.length ? `<h3>未计价模型 · 全部历史</h3><ul>${unpriced.map(item => {
+      if (typeof item === 'string') return `<li>${esc(item)}</li>`;
+      const model = get(item, 'model', 'name'), provider = get(item, 'provider');
+      const action = model && provider && provider !== '*' ? `<button class="table-action" type="button" data-fill-model="${esc(model)}" data-fill-provider="${esc(provider)}">添加价格规则</button>` : '';
+      return `<li>${esc(model)} · ${esc(provider)} · ${number(item.total_tokens)} Token ${action}</li>`;
+    }).join('')}</ul><p class="analytics-muted">请核对生效时间，保存后可在价格规则页按筛选范围补算。</p>` : '<p class="analytics-muted">当前没有未计价模型。</p>';
   }
 
   function providerEntries() {
@@ -1005,6 +1011,7 @@
 
   async function loadPricing() {
     state.loadingPricing = true;
+    state.pricingUnavailable = false;
     try {
       const payload = await readJson('/api/pricing');
       state.pricingRules = Array.isArray(payload.rules) ? payload.rules : [];
@@ -1012,6 +1019,7 @@
       renderPricing();
       showStatus($('#pricingStatus'), '价格规则已载入。');
     } catch (error) {
+      state.pricingUnavailable = true;
       state.pricingRules = [];
       renderPricing(error.message);
     } finally { state.loadingPricing = false; }
@@ -1144,6 +1152,7 @@
       state.pricingRules = Array.isArray(result.rules) ? result.rules : rules;
       renderPricing();
       $('#pricingRuleDialog').close();
+      if ($('#pricingTabDiagnostics')?.getAttribute('aria-selected') === 'true') $('#pricingTabRules').click();
       showStatus($('#pricingStatus'), '价格规则已保存。历史记录沿用原规则；需要时可预览重算。');
       if (window.CodexDashboard) window.CodexDashboard.refresh();
       renderTrend(); renderTasks(); renderSessions();
@@ -1169,15 +1178,28 @@
     return Object.fromEntries(params.entries());
   }
 
-  async function previewReprice() {
-    const button = $('#previewReprice');
-    button.disabled = true;
+  async function previewReprice(onlyMissing = false) {
+    const buttons = [$('#previewReprice'), $('#previewMissingPrices')].filter(Boolean);
+    buttons.forEach(b => { b.disabled = true; });
+    state.preview = null;
+    $('#repricePreview').hidden = true;
     try {
-      const result = await writeJson(`/api/reprice/preview?${new URLSearchParams(repricePayload()).toString()}`, repricePayload());
+      const filters = repricePayload();
+      const result = await writeJson(`/api/reprice/preview?${new URLSearchParams(filters).toString()}`, onlyMissing ? { ...filters, only_unpriced: true } : filters);
+      if (onlyMissing && result.only_unpriced !== true) throw new Error('当前服务不支持仅补算未计价请求。');
       state.preview = result;
       const count = numeric(get(result, 'request_count'));
-      $('#repricePreviewSummary').textContent = `将重算当前筛选范围内 ${number(count)} 条请求。请检查新旧费用后明确确认。`;
-      const facts = [
+      const unresolved = numeric(result.unpriced_request_count) || 0;
+      const covered = Math.max(0, count - unresolved);
+      $('#repricePreviewSummary').textContent = onlyMissing
+        ? `筛选范围内有 ${number(count)} 条未计价请求，可补算 ${number(covered)} 条，仍缺价 ${number(unresolved)} 条。保留已有价格及免费记录。`
+        : `将重算当前筛选范围内 ${number(count)} 条请求。请检查新旧费用后明确确认。`;
+      const facts = onlyMissing ? [
+        ['补算前状态', count ? '未计价' : '无缺价记录'],
+        ['可补算请求', number(covered)],
+        ['新增费用 · 折扣前', covered ? currency(result.cost_before_discount_usd) : '—'],
+        ['新增费用 · 折扣后', covered ? currency(result.cost_after_discount_usd) : '—']
+      ] : [
         ['之前费用 · 折扣前', currency(get(result, 'previous_cost_before_discount_usd'))],
         ['预览费用 · 折扣前', currency(get(result, 'cost_before_discount_usd'))],
         ['之前费用 · 折扣后', currency(get(result, 'previous_cost_after_discount_usd'))],
@@ -1185,10 +1207,11 @@
       ];
       $('#repricePreviewFacts').innerHTML = facts.map(item => `<div class="analytics-metric"><dt>${esc(item[0])}</dt><dd>${esc(item[1])}</dd></div>`).join('');
       $('#repricePreview').hidden = false;
-      $('#confirmReprice').disabled = !result.preview_token || count === 0;
+      $('#confirmReprice').textContent = onlyMissing ? '确认补算' : '确认重算当前范围';
+      $('#confirmReprice').disabled = !result.preview_token || count === 0 || (onlyMissing && !covered);
       showStatus($('#pricingStatus'), '预览已生成，历史费用尚未修改。');
     } catch (error) { showStatus($('#pricingStatus'), `无法生成重算预览：${error.message}`, true); }
-    finally { button.disabled = false; }
+    finally { buttons.forEach(b => { b.disabled = false; }); }
   }
 
   async function confirmReprice() {
@@ -1199,6 +1222,7 @@
       const result = await writeJson('/api/reprice', { preview_token: state.preview.preview_token });
       $('#repricePreview').hidden = true;
       state.preview = null;
+      void fetchDiagnostics();
       showStatus($('#pricingStatus'), `已重算 ${number(result.updated_count)} 条请求。${result.backup_path ? `备份：${result.backup_path}` : ''}`);
       if (window.CodexDashboard) await window.CodexDashboard.refresh();
       else await loadQueryData(true);
@@ -1304,7 +1328,21 @@
       const deleteButton = event.target.closest('[data-delete-rule]');
       if (deleteButton) deletePricingRule(deleteButton.dataset.deleteRule);
     });
-    $('#previewReprice').addEventListener('click', previewReprice);
+    $('#unpricedModels').addEventListener('click', async event => {
+      const action = event.target.closest('[data-fill-model]');
+      if (!action || state.loadingPricing) return;
+      await loadPricing();
+      if (state.pricingUnavailable) return;
+      const provider = $('#pricingProvider');
+      const id = action.dataset.fillProvider;
+      if (![...provider.options].some(item => item.value === id)) provider.append(new Option(id, id));
+      openPricingForm();
+      provider.value = id;
+      $('#pricingModel').value = action.dataset.fillModel;
+      $('#priceInput').focus();
+    });
+    $('#previewMissingPrices')?.addEventListener('click', () => previewReprice(true));
+    $('#previewReprice').addEventListener('click', () => previewReprice(false));
     $('#cancelReprice').addEventListener('click', () => { state.preview = null; $('#repricePreview').hidden = true; });
     $('#confirmReprice').addEventListener('click', confirmReprice);
     $$('[data-close-dialog]').forEach(button => button.addEventListener('click', () => { const dialog = document.getElementById(button.dataset.closeDialog); if (dialog && dialog.open) dialog.close(); }));

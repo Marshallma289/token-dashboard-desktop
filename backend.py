@@ -4162,10 +4162,12 @@ class DashboardDB:
     def _query_filtered_rows(
         self, *, days=0, provider=None, workspace=None, model=None,
         start_date=None, end_date=None, task_id=None, source_kind=None,
-        columns: str = "*", as_tuples: bool = False, ordered: bool = True,
+        columns: str = "*", as_tuples: bool = False, ordered: bool = True, only_unpriced=False,
     ) -> List[Any]:
         predicate, params = self._filter_sql(days=days, provider=provider, workspace=workspace,
             model=model, start_date=start_date, end_date=end_date, task_id=task_id, source_kind=source_kind)
+        if only_unpriced:
+            predicate += (" AND " if predicate else " WHERE ") + "pricing_status = 'unpriced'"
         sql = f"SELECT {columns} FROM usage_records" + predicate + (" ORDER BY day,hour,timestamp,request_id" if ordered else "")
         with self._reader() as reader:
             if as_tuples:
@@ -4638,11 +4640,15 @@ class DashboardDB:
 
     def reprice_preview(
         self, *, days=0, provider=None, workspace=None, model=None,
-        start_date=None, end_date=None, source_kind=None,
+        start_date=None, end_date=None, source_kind=None, only_unpriced=False,
     ) -> Dict[str, Any]:
+        if type(only_unpriced) is not bool:
+            raise ValueError("only_unpriced must be a boolean")
         filters = {"days": int(days or 0), "provider": provider, "workspace": workspace,
                    "model": model, "start_date": start_date, "end_date": end_date,
                    "source_kind": source_kind}
+        if only_unpriced:
+            filters["only_unpriced"] = True
         # Match scan/dashboard lock order and hold a stable view through quote,
         # data hashing, and preview persistence. A concurrent scan or price edit
         # must invalidate this preview rather than mix two generations.
@@ -4698,6 +4704,7 @@ class DashboardDB:
             "cost_after_discount_usd": new_after,
             "previous_cost_before_discount_usd": old_before,
             "previous_cost_after_discount_usd": old_after,
+            "only_unpriced": only_unpriced,
             "unpriced_request_count": unpriced,
             "preview_token": token,
         }
@@ -4751,6 +4758,16 @@ class DashboardDB:
                 self._connection.execute("DELETE FROM reprice_previews WHERE token=?", (preview_token,))
                 self._connection.commit()
                 raise ValueError("usage data changed after preview")
+            if filters.get("only_unpriced"):
+                # Skip unresolved records as well as frozen paid/free snapshots.
+                rows = [row for row in rows if self._quote_for_usage(
+                    row["model"], row["provider"], row["timestamp"], row["input_tokens"],
+                    row["cached_input_tokens"], row["cache_write_input_tokens"], row["output_tokens"],
+                    aggregate=row["source_kind"] == "hermes",
+                    hermes_metadata=_unpack_hermes_meta(row["hermes_metadata"])
+                    if row["source_kind"] == "hermes" else None)["pricing_status"] != "unpriced"]
+                if not rows:
+                    raise ValueError("No missing prices can be filled")
             backup_path = self._reprice_backup_locked()
             updated = 0
             try:
@@ -6215,7 +6232,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._write_json(result)
                 return
             if route == "/api/reprice/preview":
-                allowed = {"days", "provider", "workspace", "model", "start_date", "end_date", "source_kind"}
+                allowed = {"days", "provider", "workspace", "model", "start_date", "end_date", "source_kind", "only_unpriced"}
                 if set(body).difference(allowed):
                     self._write_json({"error": "invalid_filters"}, HTTPStatus.BAD_REQUEST)
                     return

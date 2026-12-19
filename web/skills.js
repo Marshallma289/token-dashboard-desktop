@@ -1,7 +1,8 @@
 (() => {
   'use strict';
 
-  const agents = { codex: 'Codex', hermes: 'Hermes', antigravity: 'Antigravity' };
+  const agents = { shared: '统一库', codex: 'Codex', hermes: 'Hermes', antigravity: 'Antigravity' };
+  const sharedViews = { library: '跨工具管理', market: '市场', backup: '备份' };
   const views = { library: '技能库', installed: '已装', external: '外部', market: '市场', backup: '备份', settings: '设置' };
   const sourceNames = { local: '本地', archive: '压缩包', github: 'GitHub', git: 'Git', market: 'skills.sh', 'skills.sh': 'skills.sh', external: '外部', imported: '已导入', builtin: '内置' };
   const importModes = { local: ['本地目录', '路径', '技能目录或包含技能的上级目录'], archive: ['压缩包', '压缩包路径', '服务主机上的 .zip 或 .skill 文件'], github: ['GitHub', '仓库地址', 'https://github.com/owner/repo'] };
@@ -58,6 +59,9 @@
   const note = (value, role = 'status') => value ? `<p class="skills-notice${role === 'alert' ? ' skills-notice-error' : ''}" role="${role}">${esc(value)}</p>` : '';
   const loading = value => `<p class="skills-loading" role="status">${esc(value)}</p>`;
   const commonErrors = {
+    'Disable affected managed deployments before retrying.': '请先停用相关的受管安装，再重试。',
+    'Local skill files have changed. Preserve your edits before retrying.': '检测到本地改动，已停止操作。请保留改动并核对版本。',
+    'Directory links are unavailable here. Choose copy mode.': '无法创建链接，请改用复制文件。',
     invalid_body: '请求格式不正确。', invalid_operation_or_payload: '当前服务不接受此操作或参数。',
     invalid_payload: '操作参数不正确。', sync_conflict: '本地和远端都有变更，未覆盖任何一侧。',
     sync_conflict_stale: '版本已变化，请重新核对后再选择处理方式。',
@@ -254,11 +258,85 @@
     const busy = !!ws.busy;
     return `<div class="skills-presets"><label for="skillsPreset">预设</label><select id="skillsPreset">${option('', '选择预设', ws.preset)}${choices.map(item => option(presetName(item), `${presetName(item)} · ${list(item.ids).length} 项`, ws.preset)).join('')}</select>${btn('启用成员', 'preset-apply', { value: 'enable', disabled: busy || !members.some(canInstall) })}${btn('停用成员', 'preset-apply', { value: 'disable', disabled: busy || !members.some(canDisable) })}${btn('删除预设', 'preset-delete', { tone: 'danger-quiet', disabled: busy || !selected })}${btn('新建预设', 'preset-save', { glyph: 'plus', disabled: busy })}</div>`;
   }
+  const targetNames = { codex: 'Codex', hermes: 'Hermes', antigravity: 'Antigravity', claude: 'Claude Code', gemini: 'Gemini CLI', opencode: 'OpenCode' };
+  const cellNames = { off: '启用', link: '已链接', copy: '已复制', modified: '有改动', missing: '已缺失', moved: '路径变更', external: '外部', unavailable: '不可用' };
+  const canChange = cell => ['off', 'link', 'copy', 'missing'].includes(cell?.status);
+  const activeCell = cell => ['link', 'copy'].includes(cell?.status);
+  const targetKeys = Object.keys(targetNames);
+
+  function sharedToolbar(ws) {
+    const sources = list(ws.data.sources);
+    return `<div class="shared-guide"><span>导入一次，按工具启用。更新或回滚会同步到受管安装，外部安装受保护。</span>
+      <div class="skills-actions">${sources.map((s, i) => btn(`从 ${agents[s.name] || s.name} 导入`, 'shared-source', { value: String(i), title: s.path, glyph: 'download' })).join('')}${ws.data.discovered?.length ? btn('发现本机技能 · ' + ws.data.discovered.length, 'shared-discover') : ''}${btn('查看目录', 'shared-paths')}</div></div>`;
+  }
+
+  function sharedGrid(ws, items) {
+    const headers = targetKeys.map(a => `<th scope="col" title="${esc(ws.data.agents[a].root)}">${targetNames[a]}</th>`).join('');
+    const rows = items.map(skill => {
+      const id = idOf(skill);
+      const title = nameOf(skill);
+      const cells = targetKeys.map(agent => {
+        const cell = skill.targets[agent];
+        const label = cellNames[cell.status];
+        const locked = !canChange(cell) || skill.modified;
+        return `<td><button type="button" class="shared-cell" data-skill-action="shared-toggle" data-value="${esc(id)}" data-target="${agent}"
+          aria-label="${esc(title)} · ${targetNames[agent]} · ${label}" title="${esc(cell.path)}" aria-pressed="${activeCell(cell)}" ${locked || ws.busy ? 'disabled' : ''}>${activeCell(cell) ? icon('check') : ''}${label}</button></td>`;
+      }).join('');
+      return `<tr><th scope="row"><div class="shared-name"><input type="checkbox" data-skill-selection="${esc(id)}" aria-label="选择 ${esc(title)}" ${ws.selection.has(id) ? 'checked' : ''}>
+        <div><button type="button" class="skills-title-btn" data-skill-action="detail" data-value="${esc(id)}" title="${esc(skill.description)}">${esc(title)}</button>
+        <small>${esc(sourceLabel(sourceOf(skill)))} · v${esc(skill.version)}${skill.modified ? ' · 库内有改动' : ''}</small></div></div></th>${cells}
+        <td>${hasUpdate(ws, skill) ? btn('可更新', 'update', { value: id, tone: 'warning' }) : btn('管理', 'shared-edit', { value: id })}</td></tr>`;
+    }).join('');
+    return `<div class="shared-scroll" tabindex="0" role="region" aria-label="跨工具技能列表"><table class="shared-grid"><thead><tr><th scope="col">技能</th>${headers}<th scope="col">操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  function editTargets(ws, items, target = '') {
+    const batch = items.length > 1;
+    const actions = { keep: '保持现状', auto: '自动启用', link: '使用链接', copy: '复制文件', off: '停用' };
+    const fields = targetKeys.filter(a => !target || a === target).map(a => {
+      const cells = items.map(s => s.targets[a]);
+      const locked = items.filter(s => !canChange(s.targets[a]) || s.modified).length;
+      const status = batch ? `可调整 ${items.length - locked} 项，跳过 ${locked} 项` : cells[0].status === 'off' ? '未启用' : cellNames[cells[0].status];
+      const initial = !target ? 'keep' : activeCell(cells[0]) ? 'off' : 'auto';
+      const path = batch ? ws.data.agents[a].root : cells[0].path;
+      const choices = Object.entries(actions).filter(([mode]) => mode !== 'off' || cells.some(c => c.managed));
+      return `<label class="shared-field"><span><strong>${targetNames[a]}</strong> · ${status}<small>${esc(path)}</small></span><select name="${a}" ${locked === items.length ? 'disabled' : ''}>${choices.map(([m, name]) => option(m, name, initial)).join('')}</select></label>`;
+    }).join('');
+    const heading = batch ? `批量管理 ${items.length} 项技能` : `管理 ${nameOf(items[0])}`;
+    showModal(heading, `${batch ? `<details><summary>查看选中技能</summary><p>${items.map(s => esc(nameOf(s))).join('、')}</p></details>` : ''}
+      <p>自动启用优先创建链接，无法链接时复制。停用只移除统一库部署的文件，保留库内版本。</p>${fields}`, {
+      label: '应用更改', submit: async form => {
+        const changes = [];
+        for (const skill of items) {
+          const targets = {};
+          for (const a of targetKeys) {
+            const mode = form.get(a);
+            const cell = skill.targets[a];
+            if (!mode || mode === 'keep' || skill.modified || !canChange(cell) || mode === cell.status
+                || (mode === 'auto' && activeCell(cell)) || (mode === 'off' && !cell.managed)) continue;
+            targets[a] = mode;
+          }
+          if (Object.keys(targets).length) changes.push({ id: idOf(skill), revision: skill.revision, targets });
+        }
+        if (!changes.length) throw new Error('没有可应用的变更，请选择目标工具和部署方式。');
+        if (changes.length > 256) throw new Error('每次最多调整 256 项技能，请缩小选择范围。');
+        const result = await request('shared', 'distribute', { changes, confirm: true });
+        ws.data = result.state;
+        ws.lastImport = [];
+        ws.selection.clear();
+        ws.notice = `已调整 ${changes.length} 项技能，共 ${changes.reduce((n, c) => n + Object.keys(c.targets).length, 0)} 处安装变更。`;
+        ws.error = result.warning || '';
+        say(ws.notice);
+        paint(ws);
+      }
+    });
+  }
+
   function renderList(ws) {
     if (!ws.data) return ws.pending.has('state') ? loading('正在读取技能工作区…') : '';
     const results = getResults(ws);
     const missing = ws.view === 'installed' || ws.view === 'external' ? list(ws.data.missing_skill_docs) : [];
-    return `<div class="skills-toolbar">
+    return `${ws.agent === 'shared' ? sharedToolbar(ws) : ''}<div class="skills-toolbar">
       <label class="skills-search">${icon('search')}<span class="skills-visually-hidden">搜索技能</span><input id="skillsSearch" type="search" value="${esc(ws.query)}" placeholder="搜索名称、说明或标签" autocomplete="off"></label>
       <label class="skills-visually-hidden" for="skillsSource">技能来源</label><select id="skillsSource">${option('', '全部来源', ws.source)}${results.sources.map(source => option(source, sourceLabel(source), ws.source)).join('')}</select>
       <label class="skills-visually-hidden" for="skillsTag">技能标签</label><select id="skillsTag">${option('', '全部标签', ws.tag)}${option('__untagged', '无标签', ws.tag)}${results.tags.map(value => option(value, value, ws.tag)).join('')}</select>
@@ -266,7 +344,7 @@
       ${ws.view === 'library' ? btn('检查更新', 'check-updates', { glyph: 'refresh', disabled: !!ws.busy || !ws.data.skills.some(item => !isExternal(item)) }) : ''}
     </div>
     ${missing.length ? `<details class="skills-document"><summary>${missing.length} 个目录缺少 SKILL.md</summary><ul class="skills-records">${missing.map(path => `<li><code>${esc(path)}</code></li>`).join('')}</ul></details>` : ''}
-    ${ws.view !== 'external' ? presets(ws) : ''}
+    ${ws.view !== 'external' && ws.agent !== 'shared' ? presets(ws) : ''}
     <div id="skillsResults">${renderResults(ws, results.items)}</div>`;
   }
   function renderResults(ws, items = getResults(ws).items) {
@@ -281,13 +359,15 @@
       if (ws.view === 'installed') return empty('当前工作区未安装技能', '', btn('查看技能库', 'view', { value: 'library' }));
       return empty('技能库为空', '', btn('导入技能', 'import', { glyph: 'plus', tone: 'primary' }));
     }
-    return `<div class="skills-results-head"><p class="skills-result-count">${items.length} 项技能</p>${ws.view === 'library' ? `<div class="skills-actions" id="skillsBatch">${batchControls(ws, items)}</div>` : ''}</div><div class="skills-card-grid">${items.map(skill => card(ws, skill)).join('')}</div>`;
+    return `<div class="skills-results-head"><p class="skills-result-count">${items.length} 项技能</p>${ws.view === 'library' ? `<div class="skills-actions" id="skillsBatch">${batchControls(ws, items)}</div>` : ''}</div>${ws.agent === 'shared' ? sharedGrid(ws, items) : '<div class="skills-card-grid">' + items.map(skill => card(ws, skill)).join('') + '</div>'}`;
   }
   const selectedItems = (ws, items = getResults(ws).items) => items.filter(item => !isExternal(item) && ws.selection.has(idOf(item)));
   function batchControls(ws, items) {
     const selected = selectedItems(ws, items);
     const all = selected.length === items.length && items.length > 0;
     const disabled = !!ws.busy;
+    if (ws.agent === 'shared') return btn(all ? '取消全选' : '全选结果', 'batch-select', { disabled })
+      + (selected.length ? btn('批量管理 · ' + selected.length, 'shared-batch', { tone: 'primary', disabled }) : '');
     return `${btn(all ? '取消全选' : '全选结果', 'batch-select', { disabled })}${selected.length ? `<span class="skills-count">已选 ${selected.length} 项</span>${btn('清空选择', 'batch-clear', { disabled })}${btn('批量安装', 'batch-install', { disabled: disabled || !selected.some(canInstall) })}${btn('批量停用', 'batch-disable', { disabled: disabled || !selected.some(canDisable) })}${btn('批量删除', 'batch-delete', { tone: 'danger-quiet', disabled })}` : ''}`;
   }
   function paintSelection(ws) {
@@ -369,7 +449,7 @@
     if (element.id) return [...host.querySelectorAll('[id]')].find(item => item.id === element.id);
     const data = element.dataset;
     if (data?.skillSelection) return [...host.querySelectorAll('[data-skill-selection]')].find(item => item.dataset.skillSelection === data.skillSelection && !item.disabled);
-    if (data?.skillAction) return [...host.querySelectorAll('[data-skill-action]')].find(item => item.dataset.skillAction === data.skillAction && item.dataset.value === data.value && !item.disabled);
+    if (data?.skillAction) return [...host.querySelectorAll('[data-skill-action]')].find(item => item.dataset.skillAction === data.skillAction && item.dataset.value === data.value && item.dataset.target === data.target && !item.disabled);
     return undefined;
   }
   function render() {
@@ -381,10 +461,10 @@
     const counts = { library: visible.filter(skill => !isExternal(skill)).length, installed: installedSkills(visible).length, external: visible.filter(isExternal).length };
     const root = rootPath(ws.data?.root ?? ws.rootInfo);
     host.innerHTML = `<div class="skills-context">
-      <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'codex' ? 'terminal' : active === 'hermes' ? 'hermes' : 'antigravity')}</span><div><h2>${agents[active]} 全局工作区</h2>${root ? `<code title="${esc(root)}">${esc(root)}</code>` : ''}</div></div>
+      <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'shared' ? 'layers' : active === 'codex' ? 'terminal' : active === 'hermes' ? 'hermes' : 'antigravity')}</span><div><h2>${active === 'shared' ? '统一技能库' : agents[active] + ' 全局工作区'}</h2>${root ? `<code title="${esc(root)}">${esc(root)}</code>` : ''}</div></div>
       <div class="skills-context-tools"><div class="skills-segment" role="group" aria-label="全局工作区">${Object.entries(agents).map(([key, label]) => `<button type="button" data-skill-action="agent" data-value="${key}" aria-pressed="${key === active}">${label}</button>`).join('')}</div>${btn('刷新', 'refresh', { glyph: 'refresh', disabled: ws.pending.has('state') || !!ws.busy })}${btn('导入技能', 'import', { glyph: 'plus', tone: 'primary', disabled: !!ws.busy })}</div>
     </div>
-    <nav class="skills-nav" aria-label="技能管理页面">${Object.entries(views).map(([key, label]) => `<button type="button" data-skill-action="view" data-value="${key}" ${key === ws.view ? 'aria-current="page"' : ''}><span>${label}</span>${ws.data && key in counts ? `<span class="skills-count">${counts[key]}</span>` : ''}</button>`).join('')}</nav>
+    <nav class="skills-nav" aria-label="技能管理页面">${Object.entries(active === 'shared' ? sharedViews : views).map(([key, label]) => `<button type="button" data-skill-action="view" data-value="${key}" ${key === ws.view ? 'aria-current="page"' : ''}><span>${label}</span>${ws.data && key in counts ? `<span class="skills-count">${counts[key]}</span>` : ''}</button>`).join('')}</nav>
     ${ws.loadError ? `<div class="skills-retry">${note(`读取工作区失败：${ws.loadError}`, 'alert')}${btn('重试', 'refresh')}</div>` : ''}
     ${note(ws.error, 'alert')}${!ws.busy ? note(ws.notice) : loading(ws.busy)}
     ${!ws.busy && ws.lastImport.length ? `<div class="skills-actions">${btn('查看本次导入', 'import-result', { glyph: 'arrow' })}</div>` : ''}
@@ -571,7 +651,7 @@
       const item = { ...skill, ...(result?.skill ?? result?.detail ?? result) };
       const content = text(result?.content ?? item.content ?? item.markdown ?? item.skill_md);
       const upstream = item.source?.kind === 'github' ? item.source : null;
-      const detailRows = [['作用域', `${agents[ws.agent]} · 本机全局`], ['安装根目录', rootPath(ws.data?.root)],
+      const detailRows = [['作用域', `${agents[ws.agent]} · 本机全局`], [ws.agent === 'shared' ? '统一库目录' : '安装根目录', rootPath(ws.data?.root)],
         ['状态', statusLabel(item)], ['来源', sourceLabel(sourceOf(item))], ['GitHub 来源', upstream ? '已关联' : '待核实'],
         ['GitHub 仓库', upstream?.url], ['分支或标签', upstream?.ref], ['仓库内目录', upstream?.subdir],
         ['来源提交', upstream?.revision],
@@ -584,7 +664,7 @@
       ${tagsOf(item).length ? `<div class="skills-tags">${tagsOf(item).map(tag).join('')}</div>` : ''}
       ${content ? `<details class="skills-document" open><summary>SKILL.md</summary><pre>${esc(content)}</pre></details>` : ''}
       ${item.readme_md ? `<details class="skills-document"><summary>README.md</summary><pre>${esc(item.readme_md)}</pre></details>` : ''}
-      <div class="skills-actions">${external ? `${btn('导入库', 'adopt', { value: id, disabled: !skill.path || skill.mode === 'link' })}${btn('查找 GitHub 来源', 'external-github-source', { value: id })}` : `${btn('编辑标签', 'tags', { value: id, glyph: 'tag' })}${btn('版本历史', 'history', { value: id, glyph: 'clock' })}${canPreviewUpdate(item) ? btn('预览更新', 'update', { value: id }) : ''}${btn(upstream ? '更改 GitHub 来源' : '查找 GitHub 来源', 'github-source', { value: id })}${btn('导出', 'export', { value: id, glyph: 'download' })}${btn('删除', 'delete', { value: id, tone: 'danger-quiet' })}`}</div>`);
+      <div class="skills-actions">${external ? `${btn('导入库', 'adopt', { value: id, disabled: !skill.path || skill.mode === 'link' })}${btn('查找 GitHub 来源', 'external-github-source', { value: id })}` : `${ws.agent === 'shared' ? btn('管理工具', 'shared-edit', { value: id }) : ''}${btn('编辑标签', 'tags', { value: id, glyph: 'tag' })}${btn('版本历史', 'history', { value: id, glyph: 'clock' })}${canPreviewUpdate(item) ? btn('预览更新', 'update', { value: id }) : ''}${btn(upstream ? '更改 GitHub 来源' : '查找 GitHub 来源', 'github-source', { value: id })}${btn('导出', 'export', { value: id, glyph: 'download' })}${btn('删除', 'delete', { value: id, tone: 'danger-quiet', disabled: ws.agent === 'shared' && isInstalled(item), title: ws.agent === 'shared' && isInstalled(item) ? '请先停用全部受管安装' : '' })}`}</div>`);
     });
   }
 
@@ -705,7 +785,7 @@
       if (!stillOpen()) return;
       const changes = list(result?.changes);
       const statuses = { added: '新增', modified: '修改', deleted: '删除' };
-      const body = `<p>${changes.length ? `${changes.length} 个文件有变更` : '没有实质内容变更。'}</p>
+      const body = `${ws.agent === 'shared' && isInstalled(skill) ? '<p>应用更新会同步到所有已启用的受管安装。</p>' : ''}<p>${changes.length ? `${changes.length} 个文件有变更` : '没有实质内容变更。'}</p>
         ${result?.revision ? `<p class="skills-muted">来源提交 <code>${esc(text(result.revision).slice(0, 12))}</code></p>` : ''}
         ${result?.local_modified ? note('已保留本地改动。请先导出现有副本或核对差异，再决定如何处理。', 'alert') : ''}
         ${result?.truncated ? note('预览已截断，部分差异未展示。') : ''}<div class="skills-diff">${changes.map(item => `<details class="skills-document"><summary>${esc(statuses[item.status] || item.status)} · ${esc(item.path)}</summary><pre>${esc(text(item.diff) || (item.binary ? '二进制文件' : '未展示差异'))}</pre></details>`).join('')}</div>
@@ -718,7 +798,7 @@
     });
   }
 
-  const activityNames = { install: '安装', disable: '停用', delete: '删除', tags: '编辑标签', preset_save: '保存预设', preset_apply: '启停预设成员', preset_delete: '删除预设', import_selected: '导入技能', apply_update: '应用更新', rollback: '回滚版本', root: '设置目录', export: '导出技能', backup_create: '创建备份', backup_restore: '恢复备份', sync_connect: '设置同步连接', sync_push: '推送同步', sync_pull: '拉取同步', sync_resolve: '处理同步冲突' };
+  const activityNames = { distribute: '跨工具部署', install: '安装', disable: '停用', delete: '删除', tags: '编辑标签', preset_save: '保存预设', preset_apply: '启停预设成员', preset_delete: '删除预设', import_selected: '导入技能', apply_update: '应用更新', rollback: '回滚版本', root: '设置目录', export: '导出技能', backup_create: '创建备份', backup_restore: '恢复备份', sync_connect: '设置同步连接', sync_push: '推送同步', sync_pull: '拉取同步', sync_resolve: '处理同步冲突' };
   function showActivity(ws) {
     const title = `${agents[ws.agent]} · 活动日志`;
     return modalRead(ws, title, async stillOpen => {
@@ -840,7 +920,7 @@
       return;
     }
     if (action === 'view') {
-      if (!Object.hasOwn(views, value) || ws.view === value) return;
+      if (!Object.hasOwn(active === 'shared' ? sharedViews : views, value) || ws.view === value) return;
       ws.view = value;
       ws.selection.clear();
       ws.query = ws.source = ws.tag = '';
@@ -856,6 +936,31 @@
       render();
       host.querySelector('#skillsSearch')?.focus();
       return;
+    }
+    if (ws.agent === 'shared' && ws.data) {
+      if (action === 'shared-source') {
+        const source = ws.data.sources[Number(value)];
+        return modalRead(ws, '扫描技能目录', stillOpen => showCandidates(ws, 'local', { path: source.path }, stillOpen), '正在读取技能并校验文件…');
+      }
+      if (action === 'shared-discover') {
+        const results = ws.data.discovered.map((item, i) => `<li><div><strong>${esc(item.name)} · ${targetNames[item.agent]}</strong><small>${esc(item.path)}</small></div>${btn('预览导入', 'shared-preview', { value: i })}</li>`);
+        return showModal('发现本机技能', `<p>只列出普通技能目录。导入会在统一库保留独立副本，原目录继续由原工具管理。</p><ul class="skills-records">${results.join('')}</ul>`);
+      }
+      if (action === 'shared-preview') {
+        const entry = ws.data.discovered[Number(value)];
+        return modalRead(ws, '查看本机技能', stillOpen => showCandidates(ws, 'local', { path: entry.path }, stillOpen));
+      }
+      if (action === 'shared-paths') {
+        const paths = targetKeys.map(a => {
+          const entry = ws.data.agents[a];
+          return '<div><dt>' + targetNames[a] + '</dt><dd>' + esc(entry.root) + (entry.available ? '' : ' · 不可用，请检查路径或访问权限') + '</dd></div>';
+        });
+        return showModal('工具安装目录', '<dl class="skills-meta">' + paths.join('') + '</dl><p>Codex、Hermes 和 Antigravity 沿用各工作区的设置。启用技能时才创建缺少的目录。</p>');
+      }
+      if (action === 'shared-batch') return editTargets(ws, selectedItems(ws));
+      if (action === 'shared-edit' || action === 'shared-toggle') {
+        return editTargets(ws, [selectedSkill(ws, value)], control.dataset.target);
+      }
     }
     if (action === 'activity') return showActivity(ws);
     if (action === 'activity-export') return exportActivity(ws);

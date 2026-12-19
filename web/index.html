@@ -253,7 +253,7 @@
           <p class="panel-description">单价单位为 USD / 百万 Token。倍率 0.8 表示八折；历史记录沿用当时规则。保存规则不会自动改写历史费用。</p>
           <div class="table-wrap analytics-table-wrap"><table id="pricingTable"><thead><tr><th>供应商</th><th>模型</th><th>输入 / 百万</th><th>缓存读取 / 百万</th><th>缓存写入 / 百万</th><th>输出 / 百万</th><th>倍率</th><th>生效时间</th><th>来源 / 备注</th><th>操作</th></tr></thead><tbody></tbody></table></div>
           <div id="pricingEmpty" class="empty-state" hidden>暂无自定义价格规则。</div>
-          <div class="reprice-actions"><button id="previewReprice" class="reset-button" type="button">预览历史重算</button><span>按当前全局日期与筛选范围预览，确认后才会更新历史费用。</span></div>
+          <div class="reprice-actions"><button id="previewMissingPrices" class="export-button" type="button">仅补算未计价</button><button id="previewReprice" class="reset-button" type="button">预览历史重算</button><span>按当前全局日期与筛选范围预览，确认后才会更新历史费用。</span></div>
           <div id="repricePreview" class="reprice-preview" hidden><p id="repricePreviewSummary"></p><dl id="repricePreviewFacts" class="analytics-metric-grid"></dl><div class="data-location-actions"><button id="cancelReprice" class="reset-button" type="button">取消</button><button id="confirmReprice" class="export-button" type="button">确认重算当前范围</button></div></div>
           <p id="pricingStatus" class="analytics-status" role="status" aria-live="polite"></p>
         </section>

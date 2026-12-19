@@ -37,11 +37,20 @@ async function main() {
     }
     const logs = path.join(root, 'empty-logs');
     await fs.mkdir(logs);
+    const timestamp = new Date(Date.now() - 3600000).toISOString();
+    await fs.writeFile(path.join(logs,'demo.jsonl'), [
+      {timestamp, type:'session_meta', payload:{id:'demo',model_provider:'openai',cwd:'/workspace/demo'}},
+      {timestamp, type:'turn_context', payload:{model:'test-unpriced-x',turn_id:'t1'}},
+      {timestamp, type:'token_usage_record', payload:{thread_id:'demo',response_id:'r1',usage:{input_tokens:500,output_tokens:10,total_tokens:510}}}
+    ].map(r => JSON.stringify(r)).join('\n')+'\n');
+
     const port = await freePort();
     const url = `http://127.0.0.1:${port}`;
     server = spawn(process.env.PYTHON || 'python', ['-B', 'backend.py', 'serve', '--db', path.join(root, 'usage.sqlite'), '--root', logs, '--hermes-db', path.join(root, 'no-hermes.sqlite'), '--skills-data-dir', path.join(root, 'library'), '--port', String(port), '--no-open'], {
       cwd: path.resolve(__dirname, '..'),
-      env: { ...process.env, CODEX_HOME: path.join(root, 'codex'), HERMES_HOME: path.join(root, 'hermes'), DEEPL_AUTH_KEY: 'fixture:fx', PYTHONUTF8: '1' }, stdio: ['ignore', 'pipe', 'pipe']
+      env: { ...process.env, HOME: root, USERPROFILE: root, ANTIGRAVITY_HOME: path.join(root, 'antigravity'),
+        ANTIGRAVITY_SKILLS_HOME: path.join(root, 'agy-skills'), CLAUDE_CONFIG_DIR: path.join(root, 'claude'),
+        XDG_CONFIG_HOME: path.join(root, 'config'), CODEX_HOME: path.join(root, 'codex'), HERMES_HOME: path.join(root, 'hermes'), DEEPL_AUTH_KEY: 'fixture:fx', PYTHONUTF8: '1' }, stdio: ['ignore', 'pipe', 'pipe']
     });
     let serverLog = '';
     server.stdout.on('data', value => { serverLog += value; });
@@ -62,6 +71,24 @@ async function main() {
       if (request.url() === `${url}/api/skills`) calls.push(request.postDataJSON());
     });
     await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.click('#viewTabPricing');
+    await page.click('#pricingTabDiagnostics');
+    await page.click('#diagnosticsRefresh');
+    await page.click('[data-fill-model="test-unpriced-x"]');
+    await page.waitForSelector('#pricingRuleDialog[open]');
+    assert.equal(await page.inputValue('#pricingProvider'),'openai');
+    assert.equal(await page.inputValue('#pricingModel'),'test-unpriced-x');
+    for (const name of ['priceInput','priceCacheWrite','priceCachedInput','priceOutput']) await page.fill('#'+name,'4');
+    await page.fill('#priceSource','fixture');
+    await page.fill('#priceEffectiveAt','2020-01-01T00:00');
+    await page.click('#pricingRuleForm button[type=submit]');
+    await page.click('#previewMissingPrices');
+    await page.waitForSelector('#confirmReprice:enabled');
+    assert.ok((await page.textContent('#repricePreviewSummary')).includes('可补算 1 条'));
+    if (process.env.SKILLS_QA_DIR) await page.screenshot({ path: path.join(process.env.SKILLS_QA_DIR,'pricing.png') });
+    await page.click('#confirmReprice');
+    await page.waitForFunction(() => document.querySelector('#pricingStatus').textContent.includes('已重算 1'));
+    console.log('Missing price UI check passed.');
     const tab = page.getByRole('tab', { name: '技能管理' });
     await tab.focus();
     await page.keyboard.press('Enter');
@@ -137,6 +164,39 @@ async function main() {
     assert.deepEqual(calls.find(call => call.op === 'delete').payload.ids, ['catalog-alpha']);
     await ws.getByLabel('搜索技能').fill('');
 
+    await ws.getByRole('button', { name: '统一库', exact: true }).click();
+    await wait(ws.getByText('跨工具管理', { exact: true }));
+    await ws.locator('.skills-context').getByRole('button', { name: '导入技能' }).click();
+    await dialog.getByLabel('路径', { exact: true }).fill(input);
+    await dialog.getByRole('button', { name: '预览技能' }).click();
+    await dialog.getByRole('button', { name: '全选', exact: true }).click();
+    await dialog.getByRole('button', { name: '导入所选技能' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const matrix = ws.locator('.shared-grid');
+    await wait(matrix);
+    assert.equal(await matrix.locator('tbody tr').count(), 2);
+    assert.ok(await matrix.getByRole('button', { name: 'catalog-beta · Codex · 外部' }).isDisabled());
+    await ws.getByRole('button', { name: '全选结果' }).click();
+    await ws.getByRole('button', { name: /批量管理/ }).click();
+    await dialog.locator('[name=hermes]').selectOption('copy');
+    await dialog.locator('[name=antigravity]').selectOption('auto');
+    await dialog.getByRole('button', { name: '应用更改' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const alphaCopy = matrix.getByRole('button', { name: 'catalog-alpha · Hermes · 已复制' });
+    await wait(alphaCopy);
+    for (const width of [1280, 980, 375]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (process.env.SKILLS_QA_DIR) await page.screenshot({ path: path.join(process.env.SKILLS_QA_DIR, 'shared-' + width + '.png') });
+    }
+    await page.setViewportSize({ width: 1280, height: 760 });
+    await alphaCopy.click();
+    await dialog.getByRole('button', { name: '应用更改' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await wait(matrix.getByRole('button', { name: 'catalog-alpha · Hermes · 启用' }));
+    await fs.access(path.join(root, 'hermes', 'skills', 'catalog-beta', 'SKILL.md'));
+    await ws.getByRole('button', { name: 'Codex', exact: true }).click();
+    await wait(ws.getByRole('heading', { name: 'Codex 全局工作区' }));
     if (process.env.SKILLS_QA_DIR) await page.screenshot({ path: path.join(process.env.SKILLS_QA_DIR, 'skills-desktop.png') });
     await page.setViewportSize({ width: 375, height: 722 });
     await page.evaluate(() => { document.body.dataset.theme = 'dark'; });

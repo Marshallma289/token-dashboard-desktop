@@ -403,7 +403,7 @@ class DesktopBridge:
     def _choose_skills_path(self, agent: str, *, archive: bool) -> Mapping[str, Any]:
         # Selection returns only a path. The skills preview/import service owns
         # validation and all writes, regardless of how the path was entered.
-        if agent not in ("codex", "hermes", "antigravity"):
+        if agent not in ("codex", "hermes", "antigravity", "shared"):
             return {"ok": False, "error": "invalid_agent"}
         try:
             if not self._is_skills_dialog_origin():

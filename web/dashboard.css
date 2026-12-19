@@ -976,3 +976,41 @@ html { scrollbar-color: var(--border-strong) transparent; }
   .app-tab, .app-subtab, .segmented-control button, .kpi-card, .model-stat, .icon-button, .export-button { transition: none; }
 }
 
+/* Multi-agent deployment matrix */
+.shared-guide, .shared-field { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; color: var(--text-soft); font-size: 13px; line-height: 1.6; }
+.shared-guide { margin: 10px 0 14px; }
+.shared-scroll { max-height: max(320px, 63vh); overflow: auto; border: 1px solid var(--border); border-radius: var(--panel-radius); background: var(--surface); }
+.shared-scroll .shared-grid { width: 100%; min-width: 820px; border-spacing: 0; border-collapse: separate; table-layout: auto; }
+.shared-grid :is(th,td) { padding: 9px 5px; text-align: center; font-size: 13px; white-space: nowrap; }
+.shared-grid thead th { position: sticky; top: 0; z-index: 2; background: var(--surface); color: var(--text-soft); }
+.shared-grid th:first-child { position: sticky; left: 0; z-index: 1; padding-left: 15px; text-align: left; background: var(--surface); }
+.shared-grid thead th:first-child { z-index: 3; }
+.shared-grid td:last-child { padding-right: 12px; }
+.shared-name { display: flex; align-items: center; gap: 10px; white-space: normal; }
+.shared-name > div { width: clamp(138px, 16vw, 300px); overflow-wrap: anywhere; }
+.shared-name small, .shared-field small { display: block; color: var(--text-muted); font-size: 12px; font-weight: 400; margin-top: 3px; }
+.shared-name input { width: 16px; height: 16px; accent-color: var(--accent); }
+.shared-cell { display: inline-flex; justify-content: center; align-items: center; gap: 3px; min-width: 72px; min-height: 36px; border-radius: 7px; background: transparent; color: var(--text-soft); border: 1px solid var(--border); font-size: 13px; }
+.shared-cell[aria-pressed="true"], .shared-cell:hover:enabled { color: var(--accent-strong); background: var(--accent-soft); border-color: var(--border-strong); }
+.shared-cell:disabled { border-color: transparent; color: var(--text-muted); opacity: 1; }
+.shared-cell svg { width: 15px; }
+.shared-field { padding: 12px 0; border-top: 1px solid var(--border); }
+.shared-field > span { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
+.shared-field select { color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px; }
+@media (max-width: 700px) {
+  .shared-cell, .shared-field select { min-height: 44px; }
+  .shared-grid th:first-child { position: static; }
+  .shared-grid thead th:first-child { position: sticky; left: auto; }
+}
+.unpriced-models h3 { font-size: 14px; }
+.unpriced-models li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; font-size: 13px; overflow-wrap: anywhere; }
+.unpriced-models .table-action { flex: none; min-height: 34px; }
+@media (min-width: 900px) and (max-width: 1140px) {
+  .shared-scroll .shared-grid { min-width: 710px; }
+  .shared-grid :is(th, td) { padding-inline: 3px; font-size: 12px; }
+  .shared-grid th:first-child { padding-left: 9px; }
+  .shared-name { gap: 6px; }
+  .shared-name > div { width: 128px; }
+  .shared-cell { min-width: 65px; font-size: 12px; }
+  .shared-grid td:last-child { padding-right: 6px; }
+}

@@ -29,7 +29,7 @@ SOURCE_TREES = ("tests", "web", "assets", ".github/workflows")
 EXCLUDED_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "release", "dist", "build", "work", "outputs"}
 RUNTIME_FILES = (
     "backend.py", "hermes_source.py", "antigravity_source.py", "desktop.py", "pricing.py", "VERSION", "requirements-desktop.txt",
-    "updater.py", "update_helpers.py", "skills_service.py", "skills_core.py", "skills_sources.py", "skills_backup.py",
+    "updater.py", "update_helpers.py", "skills_service.py", "skills_core.py", "skills_shared.py", "skills_sources.py", "skills_backup.py",
     "skills_github.py", "skills_autosync.py", "skills_upstream.py", "skills_translation.py",
 )
 PORTABLE_FILES = (

@@ -1,5 +1,23 @@
 # Codex Token Dashboard
 
+## 1.10.0 统一技能库与缺价补算
+
+打开 **技能管理 → 统一库**。每行是一项技能，每一列对应一个工具。Codex、Hermes 和 Antigravity 原有工作区继续独立使用，统一库也能向 Claude Code、Gemini CLI 和 OpenCode 的本机全局技能目录分发。新增的三个目标只涉及技能文件。
+
+1. 在 **查看目录** 核对路径。可从本机扫描结果、原有技能库、CC Switch、文件夹、压缩包、GitHub 或市场预览导入。若没有显示 CC Switch 入口，在 **导入技能 → 本地目录** 选择包含各技能的实际目录。确认导入只在看板中创建副本。
+2. 点击单元格或 **管理** 选择工具。勾选多行后使用 **批量管理**。自动启用优先创建目录链接，链接不可用时复制。链接共享同一份文件，直接编辑会影响其他链接。若要隔离不同工具的改动，请选择复制。
+3. **外部** 表示该位置已有同名目录、同名声明或其他管理器的安装。看板不会接管或覆盖它。若要从 CC Switch 迁移，请先导入并核对版本、创建备份，再在原工具中停用相应安装，刷新统一库后启用。只想共用现有技能时，可保留原安装，仅在空缺的工具列启用。
+4. 点击 **检查更新** 核对文件差异。应用或回滚时同步各受管安装。操作中若检测到目标被替换或副本被修改，会停止并回退本批次。停用保留库内版本。删除前需先停用全部受管安装。
+5. **备份** 支持本地快照和手动 Git 同步，分支为 skills-shared。快照不包含本机部署关系。CLI 使用 `--agent shared --op state` 读取状态，分发操作使用 `--op distribute --payload-stdin --apply`，传入每项的 id、最新 revision、目标工具与模式，并明确确认。
+
+### 只补算未计价的请求
+
+在 **价格与数据 → 扫描诊断** 查看全部历史缺价项。点击 **添加价格规则**，核对自动带入的供应商与模型，填写单价、倍率、来源和生效时间。要覆盖早期请求，生效时间须早于或等于相应请求时间。
+
+回到 **价格规则**，选好日期、来源和其他筛选条件，点击 **仅补算未计价**。核对可补算数量、仍缺价数量及新增费用后确认。写入前自动校验并保存数据库备份。原有计价、免费以及仍无适用规则的记录保持原样。需要重新计算已有费用时，使用原来的 **预览历史重算**。
+
+本次参考 [CC Switch 的技能分发](https://github.com/farion1231/cc-switch/blob/0b7e5cba55721ff6728a46364652ffada203565b/src-tauri/src/services/skill/sync.rs) 和 [缺价回填](https://github.com/farion1231/cc-switch/blob/0b7e5cba55721ff6728a46364652ffada203565b/src-tauri/src/services/model_pricing.rs)。看板沿用各数据源的缓存归一化、四类价格拆分、供应商倍率及历史快照。CC Switch 的 [Codex 速度与长上下文计价](https://github.com/farion1231/cc-switch/blob/0b7e5cba55721ff6728a46364652ffada203565b/src-tauri/src/proxy/usage/codex_pricing.rs) 需要结合实际服务档位和供应商规则判断。本版保留既有参考单价及固定费率选择，不推测额外加价。
+
 ## 1.9.0：新增 Antigravity（反重力）用量统计与技能管理
 
 - **Antigravity 用量数据源**：只读扫描本机 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`（支持 `ANTIGRAVITY_HOME` 与 `--antigravity-root` 覆盖），顶部“数据源”新增 `Antigravity` 筛选，支持增量扫描、历史留存、单次请求耗时/速度估算（`tool_calls` → 工具派发）、`invoke_subagent` 主/子代理任务关联与诊断视图。

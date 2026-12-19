@@ -854,7 +854,7 @@
       : (scope === 'request_sources' || scope === 'codex_only' ? '仅 Codex · ' : '')
         + (m.speedSampleCount > 0 ? `${formatNumber(m.speedSampleCount)} 个完整轮次` : '暂无完整轮次');
     const cards = [
-      [`预估费用 USD · ${state.costMode === 'before' ? '折扣前' : '折扣后'}`, pricingStatus.label(m.pricingStatus, formatCurrency(activeCost)), costSub, activeCost, costDetails],
+      [`预估费用 USD · ${state.costMode === 'before' ? '折扣前' : '折扣后'}${m.pricingStatus === 'partial' ? ' · 部分计价' : ''}`, m.pricingStatus === 'partial' ? formatCurrency(activeCost) : pricingStatus.label(m.pricingStatus, formatCurrency(activeCost)), costSub, activeCost, costDetails],
       [timeAttribution.summary_incomplete ? '总 Token（已确认）' : '总 Token', formatCompact(m.total), timeAttribution.summary_incomplete ? '跨日累计未能完整归入当前范围' : hasHermes ? '含 Hermes 独立缓存，推理计入输出' : '推理已计入输出', m.total],
       ['今日 Token', timeAttribution.today_incomplete ? '未完整' : formatCompact(today), timeAttribution.today_incomplete ? `已确认 ${formatNumber(today)} Token · 跨日累计未分日` : todayRows.length ? `${todayRows.length} 条模型记录` : '今日暂无记录', timeAttribution.today_incomplete ? '未完整' : today],
       ['请求数', formatCompact(m.requests), hasHermes ? 'Hermes 按 API 调用计数' : '', m.requests],

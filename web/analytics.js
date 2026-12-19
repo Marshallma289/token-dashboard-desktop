@@ -407,7 +407,11 @@
     const sum = values.reduce((a, b) => a + (b || 0), 0);
     const peak = Math.max(...values.filter(amount => amount !== null));
     const peakRow = rows[values.indexOf(peak)];
-    $('#trendSummary').innerHTML = `<div><span>区间合计 · ${esc(metricName)}</span><strong>${esc(formatValue(sum, rangePricing))}</strong></div><div><span>单日峰值 · ${esc(peakRow.date)}</span><strong>${esc(formatValue(peak, rangePricing))}</strong></div><div><span>有记录的日期</span><strong>${number(rows.length)} <small>天</small></strong></div>`;
+    const partial = monetaryMetric && rangePricing === 'partial';
+    const summaryPricing = partial ? 'priced' : rangePricing;
+    const totalLabel = partial ? '合计 · 部分计价' : `合计 · ${esc(metricName)}`;
+    const peakLabel = partial ? '峰值 · 部分计价' : '单日峰值';
+    $('#trendSummary').innerHTML = `<div><span>${totalLabel}</span><strong>${esc(formatValue(sum, summaryPricing))}</strong></div><div><span>${peakLabel} · ${esc(peakRow.date)}</span><strong>${esc(formatValue(peak, summaryPricing))}</strong></div><div><span>有记录天数</span><strong>${number(rows.length)} <small>天</small></strong></div>`;
     const width = Math.max(host.clientWidth || 680, 280);
     const height = window.innerHeight <= 720 ? 190 : window.innerHeight <= 800 ? 220 : 256;
     const left = monetaryMetric ? 72 : 52, right = 24, top = 18, bottom = 34;

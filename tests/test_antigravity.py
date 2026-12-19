@@ -256,6 +256,45 @@ class AntigravitySourceTests(unittest.TestCase):
 
 
 class AntigravityPricingTests(unittest.TestCase):
+    def test_tiered_hydrogen_and_helium_share_base_rates(self):
+        catalog = PricingCatalog()
+        for raw, base in (
+            ("gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"),
+            ("antigravity/gemini-4-hydrogen-tiered", "gemini-4-hydrogen"),
+            ("gemini-helium-high", "gemini-helium"),
+            ("models/gemini-helium-medium", "gemini-helium"),
+            ("google/gemini-helium-tiered-xhigh", "gemini-helium"),
+        ):
+            with self.subTest(model=raw):
+                self.assertEqual(canonical_model(raw), base)
+                q = catalog.quote(raw, timestamp="2026-12-19T00:00:00Z", provider="antigravity",
+                                  input_tokens=2_000_000, cached_input_tokens=1_000_000, output_tokens=100_000)
+                self.assertEqual(q.pricing_model, base)
+                self.assertAlmostEqual(q.estimated_cost_usd, 2.325)
+                self.assertAlmostEqual(q.cache_savings_after_discount_usd, 1.425)
+        for model in ("unknown", "gemini-4-neon-tiered-high", "gemini-helium-other-high"):
+            self.assertEqual(catalog.quote(model, timestamp="2026-12-19T00:00:00Z", input_tokens=1).status, "unpriced")
+
+    def test_gemini_write_cutover_and_frozen_rates(self):
+        catalog = PricingCatalog()
+        usage = dict(input_tokens=1_000_000, cache_write_input_tokens=1_000_000)
+        for model in ("gemini-helium-medium", "gemini-4-hydrogen-tiered-high"):
+            before = catalog.quote(model, timestamp="2027-01-11T23:59:59Z", **usage)
+            after = catalog.quote(model, timestamp="2027-01-12T08:00:00+08:00", **usage)
+            self.assertEqual(before.estimated_cost_usd, 0)
+            self.assertEqual(after.estimated_cost_usd, 1.875)
+            frozen = catalog.quote_from_snapshot(before.rate_snapshot, timestamp="2027-01-13T00:00:00Z", **usage)
+            self.assertEqual(frozen.estimated_cost_usd, 0)
+
+    def test_existing_variant_rule_does_not_override_other_efforts(self):
+        rule = dict(provider="antigravity", effective_at="2026-12-18T00:00:00Z",
+                    cached_input=0, cache_write=0, output=1, multiplier=1)
+        catalog = PricingCatalog([dict(rule, id="base", model="gemini-helium", input=2),
+                                  dict(rule, id="exact", model="gemini-helium-high", input=3)])
+        args = dict(timestamp="2026-12-19T00:00:00Z", provider="antigravity", input_tokens=1_000_000)
+        self.assertEqual(catalog.quote("gemini-helium-high", **args).estimated_cost_usd, 3)
+        self.assertEqual(catalog.quote("gemini-helium-medium", **args).estimated_cost_usd, 2)
+
     def test_gemini_aliases_and_reference_rates(self):
         self.assertEqual(canonical_model("models/gemini-4-neon-high"), "gemini-4-neon")
         self.assertEqual(canonical_model("antigravity/gemini-4-hydrogen-low"), "gemini-4-hydrogen")

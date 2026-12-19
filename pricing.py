@@ -20,6 +20,7 @@ DEEPSEEK_PRICING_URL = "https://api-docs.deepseek.com/quick_start/pricing/"
 QWEN_PRICING_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing"
 XIAOMI_PRICING_URL = "https://xiaomimimo.com"
 GOOGLE_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
+GOOGLE_CLOUD_PRICING_URL = "https://cloud.google.com/model-garden/pricing"
 TOKENS_PER_MILLION = 1_000_000
 _DEC_ZERO = Decimal(0)
 _DEC_ONE = Decimal(1)
@@ -177,9 +178,12 @@ XIAOMI_RATES: Dict[str, TokenRates] = {
 
 
 # Google Gemini / Antigravity PAYG reference rates (USD per million tokens).
+_HYDROGEN_HELIUM = ("gemini-4-hydrogen", "gemini-helium")
+_CACHE_WRITE_START = _dt.datetime(2027, 1, 12, tzinfo=_dt.timezone.utc)
 GEMINI_RATES: Dict[str, Tuple[TokenRates, Optional[TokenRates]]] = {
     "gemini-4-neon": (TokenRates(3.0, 0.15, 3.0, 15.0), None),
-    "gemini-4-hydrogen": (TokenRates(1.5, 0.075, 1.5, 7.5), None),
+    "gemini-4-hydrogen": (TokenRates(1.5, 0.075, 0.0, 7.5), None),
+    "gemini-helium": (TokenRates(1.5, 0.075, 0.0, 7.5), None),
     "gemini-4-carbon": (TokenRates(4.0, 0.2, 4.0, 20.0), None),
     "gemini-3.1-pro-preview": (
         TokenRates(2.0, 0.2, 2.0, 12.0),
@@ -194,7 +198,8 @@ GEMINI_RATES: Dict[str, Tuple[TokenRates, Optional[TokenRates]]] = {
 
 GEMINI_NOTES = {
     "gemini-4-neon": "Gemini 4 Neon global PAYG reference rates; custom rules override.",
-    "gemini-4-hydrogen": "Gemini 4 Hydrogen global PAYG reference rates; custom rules override.",
+    **{model: "Google 全球标准 API 估算，非订阅扣费。显式缓存写入自 2027-01-12 起按 1.875 美元/百万 Token 估算。"
+       for model in _HYDROGEN_HELIUM},
     "gemini-4-carbon": ("Gemini 4 Carbon standard PAYG reference estimate; regional or tier schedules "
                         "may differ and can be overridden in pricing rules."),
 }
@@ -225,6 +230,20 @@ for _gemini_base in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"):
         MODEL_ALIASES[f"google/{_gemini_base}-{_effort}"] = _gemini_base
         MODEL_ALIASES[f"antigravity/{_gemini_base}-{_effort}"] = _gemini_base
 
+
+# Antigravity reports both reasoning levels and specific tiered IDs. Only
+# normalize known variants. Existing per-variant custom rules stay distinct.
+_AGY_VARIANTS: Dict[str, str] = {}
+for _base in _HYDROGEN_HELIUM:
+    for _prefix in ("", "google/", "antigravity/"):
+        for _tier in ("", "-tiered"):
+            for _level in ("", "-minimal", "-low", "-medium", "-high", "-xhigh", "-extra"):
+                if _level == "-minimal" and _base != "gemini-helium":
+                    continue
+                _name = f"{_prefix}{_base}{_tier}{_level}"
+                if _name != _base and _name not in MODEL_ALIASES:
+                    _AGY_VARIANTS[_name] = _base
+MODEL_ALIASES.update(_AGY_VARIANTS)
 
 # Explicit local estimation policy; this is not a published API price.
 FREE_RATES = {"codex-auto-review": TokenRates(0.0, 0.0, 0.0, 0.0)}
@@ -381,7 +400,8 @@ def validate_pricing_rules(rules: object) -> list[Dict[str, object]]:
         model_value = raw.get("model")
         if not isinstance(model_value, str):
             raise ValueError(f"pricing rule {index} model must be a non-empty string")
-        model = canonical_model(model_value)
+        raw_model = _normalize_model(model_value)
+        model = raw_model if raw_model in _AGY_VARIANTS else canonical_model(model_value)
         if not model:
             raise ValueError(f"pricing rule {index} model must be non-empty")
 
@@ -622,24 +642,26 @@ class PricingCatalog:
             entries.sort(key=lambda item: item[0], reverse=True)
 
     def _select_rule(
-        self, model: str, provider: object, timestamp: object
+        self, model: str, provider: object, timestamp: object, *, variant: str = ""
     ) -> Optional[Dict[str, object]]:
         if not self.rules or not model:
             return None
         provider_id = str(provider).strip() if provider is not None else ""
         scopes = (provider_id, "*") if provider_id and provider_id != "*" else ("*",)
         request_time = None
+        candidates = (variant, model) if variant in _AGY_VARIANTS else (model,)
         for scope in scopes:
-            entries = self._rules_index.get((scope, model))
-            if not entries:
-                continue
-            if request_time is None:
-                request_time = _timestamp_utc(timestamp)
+            for name in candidates:
+                entries = self._rules_index.get((scope, name))
+                if not entries:
+                    continue
                 if request_time is None:
-                    return None
-            for effective_dt, rule in entries:
-                if effective_dt <= request_time:
-                    return rule
+                    request_time = _timestamp_utc(timestamp)
+                    if request_time is None:
+                        return None
+                for effective_dt, rule in entries:
+                    if effective_dt <= request_time:
+                        return rule
         return None
 
     def quote(
@@ -656,7 +678,8 @@ class PricingCatalog:
     ) -> Quote:
         pricing_model = canonical_model(model)
 
-        rule = self._select_rule(pricing_model, provider, timestamp)
+        variant = _normalize_model(model) if self.rules and pricing_model in _HYDROGEN_HELIUM else ""
+        rule = self._select_rule(pricing_model, provider, timestamp, variant=variant)
         # Keep the existing free default unless the user explicitly supplies
         # an applicable rule through the software's price settings.
         if pricing_model in FREE_RATES and rule is None:
@@ -754,12 +777,22 @@ class PricingCatalog:
             if not aggregate and long_rates is not None and int(input_tokens or 0) > GEMINI_LONG_CONTEXT_THRESHOLD:
                 rates = long_rates
                 band = "long_context"
+            source = GOOGLE_PRICING_URL
+            effective = "2026-12-16T00:00:00Z"
+            if pricing_model in _HYDROGEN_HELIUM:
+                source = GOOGLE_CLOUD_PRICING_URL
+                effective = ("2026-12-18T00:00:00Z" if pricing_model == "gemini-helium"
+                             else "2026-11-12T00:00:00Z")
+                request_time = _timestamp_utc(timestamp)
+                if request_time and request_time >= _CACHE_WRITE_START:
+                    rates = TokenRates(rates.input, rates.cached_input, 1.875, rates.output)
+                    effective = "2027-01-12T00:00:00Z"
             return _priced_quote(
                 model=pricing_model, rates=rates, multiplier=1, timestamp=timestamp,
                 input_tokens=input_tokens, cached_input_tokens=cached_input_tokens,
                 cache_write_input_tokens=cache_write_input_tokens, output_tokens=output_tokens,
-                rate_band=band, source_url=GOOGLE_PRICING_URL,
-                effective_at="2026-12-16T00:00:00Z",
+                rate_band=band, source_url=source,
+                effective_at=effective,
                 note=GEMINI_NOTES.get(pricing_model),
             )
 
@@ -837,13 +870,18 @@ class PricingCatalog:
         )
 
     def metadata(self) -> Dict[str, object]:
+        models = list(_STATIC_METADATA_MODELS)
+        if _dt.datetime.now(_dt.timezone.utc) >= _CACHE_WRITE_START:
+            for i, row in enumerate(models):
+                if row["model"] in _HYDROGEN_HELIUM:
+                    models[i] = {**row, "short_context": {**row["short_context"], "cache_write": 1.875}}
         return {
             "currency": "USD",
             "unit": "per_million_tokens",
             "reference_date": PRICING_REFERENCE_DATE,
             "is_estimate": True,
             "sources": list(_STATIC_METADATA_SOURCES),
-            "models": list(_STATIC_METADATA_MODELS),
+            "models": models,
             "rules": [dict(rule) for rule in self.rules],
             "notes": list(_STATIC_METADATA_NOTES),
         }
@@ -957,7 +995,7 @@ def _build_static_metadata_models() -> tuple[Dict[str, object], ...]:
                 if long
                 else None
             ),
-            "source": GOOGLE_PRICING_URL,
+            "source": GOOGLE_CLOUD_PRICING_URL if model in _HYDROGEN_HELIUM else GOOGLE_PRICING_URL,
             "note": GEMINI_NOTES.get(model),
         }
         for model, (short, long) in GEMINI_RATES.items()
@@ -979,6 +1017,7 @@ _STATIC_METADATA_SOURCES = (
     QWEN_PRICING_URL,
     XIAOMI_PRICING_URL,
     GOOGLE_PRICING_URL,
+    GOOGLE_CLOUD_PRICING_URL,
 )
 _STATIC_METADATA_MODELS = _build_static_metadata_models()
 _STATIC_METADATA_NOTES = (

@@ -1,5 +1,11 @@
 # Codex Token Dashboard
 
+## 1.10.4 Gemini 计价
+
+参考 [CC Switch 的模型归并规则](https://github.com/farion1231/cc-switch/blob/0b7e5cba55721ff6728a46364652ffada203565b/src-tauri/src/services/usage_stats.rs#L3288-L3312)，将 Antigravity 的 Gemini Helium、Gemini 4 Hydrogen 已知推理档位和 tiered 变体归入基础模型。原始型号和已有自定义规则保留。未识别的型号仍显示为未计价。
+
+按 [Google 全球标准 API 参考价](https://cloud.google.com/model-garden/pricing) 估算。每百万 Token 普通输入 1.50 美元、缓存读取 0.075 美元、输出 7.50 美元，三项分别计费。仅对明确记录的缓存写入，自 2027 年 1 月 12 日 UTC 起按每百万 1.875 美元估算。历史缺价可在「价格与数据」中选择「仅补算未计价」。
+
 ## 1.10.3 模型用量布局
 
 总览的「模型用量」随模块宽度自动切换为每行 1 至 3 个模型。宽屏下有 4 个模型时按两行两列排列。

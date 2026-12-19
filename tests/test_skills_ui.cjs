@@ -1,6 +1,6 @@
 // Run with NODE_PATH pointing to Playwright, or install it in the test environment.
 const { chromium } = require('playwright');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const net = require('node:net');
 const os = require('node:os');
@@ -202,7 +202,8 @@ async function main() {
     await dialog.locator('[name=antigravity]').selectOption('auto');
     await dialog.getByRole('button', { name: '应用更改' }).click();
     await dialog.waitFor({ state: 'hidden' });
-    const alphaCopy = matrix.getByRole('button', { name: 'catalog-alpha · Hermes · 已复制' });
+    const alphaCopy = matrix.getByRole('switch', { name: 'catalog-alpha · Hermes · 已复制' });
+    await wait(matrix.getByRole('switch', { name: 'catalog-alpha · Antigravity · 已复制' }));
     await wait(alphaCopy);
     for (const width of [1280, 980, 375]) {
       await page.setViewportSize({ width, height: 720 });
@@ -211,9 +212,35 @@ async function main() {
     }
     await page.setViewportSize({ width: 1280, height: 760 });
     await alphaCopy.click();
-    await dialog.getByRole('button', { name: '应用更改' }).click();
+    await wait(matrix.getByRole('switch', { name: 'catalog-alpha · Hermes · 启用' }));
+    for (const id of ['catalog-alpha', 'catalog-beta']) {
+      await fs.appendFile(path.join(input, id, 'SKILL.md'), 'updated\n');
+    }
+    await ws.getByRole('button', { name: '检查更新', exact: true }).click();
+    await ws.getByRole('button', { name: '预览批量更新 · 2' }).click();
+    await dialog.getByRole('button', { name: '更新勾选项' }).click();
     await dialog.waitFor({ state: 'hidden' });
-    await wait(matrix.getByRole('button', { name: 'catalog-alpha · Hermes · 启用' }));
+    await wait(ws.getByText('已更新 2 项，失败 0 项。'));
+    for (const id of ['catalog-alpha', 'catalog-beta']) {
+      assert.match(await fs.readFile(path.join(root, 'agy-skills', id, 'SKILL.md'), 'utf8'), /updated/);
+    }
+    const folder = path.join(root, 'ccswitch', 'skills');
+    await fs.mkdir(path.join(folder, 'cc-example'), { recursive: true });
+    await fs.writeFile(path.join(folder, 'cc-example', 'SKILL.md'), '---\nname: cc-example\n---\ntest\n');
+    await fs.cp(path.join(folder, 'cc-example'), path.join(root, 'agy-skills', 'cc-example'), { recursive: true });
+    execFileSync(process.env.PYTHON || 'python', ['-c', [
+      'import sqlite3, sys', 'd = sqlite3.connect(sys.argv[1])',
+      'd.execute("CREATE TABLE skills(directory,repo_owner,repo_name,repo_branch,readme_url,enabled_agy)")',
+      "d.execute(\"INSERT INTO skills VALUES('cc-example','test','demo','main','https://github.com/test/demo/blob/main/cc-example/SKILL.md',1)\")",
+      'd.commit()', 'd.close()'
+    ].join('\n'), path.join(root, 'ccswitch', 'cc-switch.db')]);
+    await ws.getByRole('button', { name: '迁移 CC Switch' }).click();
+    await dialog.locator('[name=path]').fill(folder);
+    await dialog.getByRole('button', { name: '预览迁移' }).click();
+    await wait(dialog.getByText('1 项技能 · 1 处安装 · 跳过 0 项'));
+    await dialog.getByRole('button', { name: '备份并接管' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await wait(matrix.getByRole('switch', { name: 'cc-example · Antigravity · 已复制' }));
     await fs.access(path.join(root, 'hermes', 'skills', 'catalog-beta', 'SKILL.md'));
     await ws.getByRole('button', { name: 'Codex', exact: true }).click();
     await wait(ws.getByRole('heading', { name: 'Codex 全局工作区' }));

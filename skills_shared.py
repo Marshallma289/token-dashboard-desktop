@@ -4,11 +4,12 @@ from contextlib import closing, contextmanager
 import hashlib
 import os
 import sqlite3
+from uuid import uuid4
 from pathlib import Path
 
 from skills_core import (
     AGENTS, TARGETS, SkillError, SkillLibrary, absolute, component, encode, info, key,
-    linked, plain, require,
+    linked, plain, require, identity, digest, copy_tree, overlap, doc,
 )
 
 
@@ -99,7 +100,7 @@ class SharedLibrary(SkillLibrary):
         return {'status': status, 'path': str(path), 'managed': bool(old)}
 
     @staticmethod
-    def import_hints(root):
+    def import_hints(root, *, installations=None):
         """Only suggest mappings backed by an explicit CC Switch skill URL."""
         from skills_sources import _github_spec
 
@@ -118,14 +119,21 @@ class SharedLibrary(SkillLibrary):
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='skills' AND type='table'").fetchone():
                     return {}
                 fields = {r[1] for r in conn.execute('PRAGMA table_info(skills)')}
-                query = 'SELECT directory,repo_owner,repo_name,repo_branch,readme_url FROM skills'
+                columns = {a: 'enabled_' + ('agy' if a == 'antigravity' else a) for a in TARGETS}
+                enabled = [a for a in columns if columns[a] in fields] if installations is not None else []
+                if installations is not None and not enabled:
+                    return {}
+                query = 'SELECT directory,repo_owner,repo_name,repo_branch,readme_url'
+                query += ''.join(',' + columns[a] for a in enabled) + ' FROM skills'
                 if 'repo_host' in fields:
                     query += " WHERE repo_host IS NULL OR lower(repo_host) = 'github.com'"
                 rows = conn.execute(query + ' LIMIT 4096').fetchall()
         except (sqlite3.Error, OSError, SkillError):
             return {}
         hints = {}
-        for directory, owner, repo, branch, readme in rows:
+        for directory, owner, repo, branch, readme, *flags in rows:
+            if installations is not None and isinstance(directory, str):
+                installations.setdefault(directory, []).append([a for a, v in zip(enabled, flags) if v == 1])
             if not all(isinstance(v, str) and v for v in (directory, owner, repo, branch, readme)):
                 continue
             try:
@@ -203,6 +211,8 @@ class SharedLibrary(SkillLibrary):
         return hashlib.sha256(encode(state).encode()).hexdigest()
 
     def _deploy(self, rec, agent, mode, txn, *, update=False):
+        if agent == 'antigravity' and mode != 'off':
+            mode = 'copy'
         root = self._target_root(agent)
         targets = rec.setdefault('targets', {})
         old = targets.get(agent)
@@ -238,7 +248,7 @@ class SharedLibrary(SkillLibrary):
         rec['targets'] = targets
         if targets and rec['digest'] != previous['digest']:
             for agent, deployment in targets.items():
-                if deployment['mode'] == 'copy':
+                if deployment['mode'] == 'copy' or agent == 'antigravity':
                     self._deploy(rec, agent, 'copy', txn, update=True)
                 else:
                     target = self._target_root(agent) / skill_id
@@ -250,7 +260,115 @@ class SharedLibrary(SkillLibrary):
         require(not rec.get('targets'), 'deployments_active', 'Disable all targets before deletion')
         super()._remove(data, root, txn, rec)
 
+    def _migration_plan(self, data, folder):
+        from skills_sources import _manifest, _digest, _size, MAX_TREE
+
+        plain(folder)
+        require(not any(overlap(folder, p) for p in [self._base, *self._roots.values()]),
+                'unsafe_root', 'Central folder overlaps a target')
+        installs = {}
+        hints = self.import_hints(folder, installations=installs)
+        require(installs and len(installs) <= 256, 'cc_invalid', 'Missing or oversized CC Switch index')
+        known = {k.casefold(): k for k in data['skills']}
+        names = [k.casefold() for k in installs]
+        ready, skipped, budget = [], [], MAX_TREE
+        for sid, rows in sorted(installs.items()):
+            try:
+                component(sid)
+                require(len(rows) == 1 and names.count(sid.casefold()) == 1, 'duplicate_id', 'Ambiguous name')
+                src = folder / sid
+                plain(src)
+                doc(src, 'SKILL.md', strict=True)
+                manifest = _manifest(src, budget=budget)
+                budget -= _size(manifest)
+                sha = digest(src)
+                rec = data['skills'].get(known.get(sid.casefold()))
+                if rec:
+                    require(rec['id'] == sid and not rec['deleted'] and not rec.get('targets')
+                            and rec['digest'] == sha, 'duplicate_id', 'Already managed or different')
+                    self._verify_tree(self._files / sid, sha, rec['identity'])
+                hint = hints.get(sid)
+                source = dict(hint, digest=_digest(manifest), origin='cc_switch') if hint else {
+                    'kind': 'local', 'path': str(folder), 'subdir': sid, 'digest': _digest(manifest)}
+                if rec and isinstance(rec['source'], dict) and rec['source'].get('kind') == 'github':
+                    require(hint and all(rec['source'].get(k) == v for k, v in hint.items()),
+                            'duplicate_id', 'Different existing repository')
+                    source = rec['source']
+                targets = {}
+                for agent in rows[0]:
+                    root = self._target_root(agent)
+                    peers = self._peers.get(agent, {}).get('skills', {})
+                    require(not any(k.casefold() == sid.casefold() and peer.get('deploy')
+                                    for k, peer in peers.items()), 'shared_conflict', 'Managed by another workspace')
+                    path = root / sid
+                    st = info(path)
+                    require(st is not None, 'missing', 'Enabled installation is missing')
+                    old = {'root': str(root), 'identity': identity(st)}
+                    if linked(st):
+                        target = os.readlink(path)
+                        dest = Path(target.removeprefix('\\\\?\\'))
+                        require(dest.is_absolute() and key(absolute(dest)) == key(src) and path.samefile(src),
+                                'shared_conflict', 'Unrelated link')
+                        old.update(mode='link', target=target)
+                    else:
+                        self._verify_tree(path, sha, old['identity'])
+                        old.update(mode='copy', digest=sha)
+                    targets[agent] = old
+                ready.append(dict(id=sid, source=source, digest=sha, targets=targets,
+                                  previous=self._revision(rec) if rec else None))
+            except (ValueError, OSError, RuntimeError) as error:
+                skipped.append(dict(id=sid, reason=getattr(error, 'code', 'unreadable')))
+        return dict(folder=str(folder), ready=ready, skipped=skipped)
+
+    def _migrate(self, data, txn, op, payload):
+        from skills_sources import _keep, _claim, _local_path
+
+        if op == 'migration_preview':
+            require(set(payload) == {'path'} and isinstance(payload['path'], str),
+                    'invalid_input', 'Select a CC Switch skills directory')
+            plan = self._migration_plan(data, absolute(_local_path(payload['path'])))
+            return dict(plan, preview_id=_keep(self, 'migration', plan))
+
+        require(set(payload) == {'preview_id', 'confirm'} and payload['confirm'] is True,
+                'confirmation_required', 'Confirm migration')
+        plan = _claim(self, payload, 'preview_id', 'migration', lambda _: None)
+        folder = Path(plan['folder'])
+        require(plan['ready'] and self._migration_plan(data, folder) == plan,
+                'shared_stale', 'Migration plan changed')
+
+        # Save one verified snapshot per skill. All adopted copies must match it
+        # byte for byte. The manifest records the original links and locations.
+        backup = self._private / 'migration-backups' / uuid4().hex
+        stage = txn.stage(backup.parent)
+        stage.mkdir()
+        (stage / 'files').mkdir()
+        for item in plan['ready']:
+            sid = item['id']
+            saved = stage / 'files' / sid
+            copy_tree(folder / sid, saved)
+            self._verify_tree(saved, item['digest'])
+        (stage / 'manifest.json').write_text(encode(plan), encoding='utf-8')
+        txn.move(stage, backup)
+        for item in plan['ready']:
+            sid = item['id']
+            self._verify_tree(folder / sid, item['digest'])
+            self._ingest(data, self._files, txn, sid, backup / 'files' / sid,
+                         item['source'], reason='import', origin=str(folder / sid))
+            rec = data['skills'][sid]
+            require(rec['digest'] == item['digest'], 'shared_stale', 'Backup changed')
+            for agent, old in item['targets'].items():
+                target = self._target_root(agent) / sid
+                self._verify_deploy(target, old)
+                # Keep identical real directories in place. Links must now
+                # point at our private library, even if the mode stays link.
+                rec['targets'][agent] = old
+                if old['mode'] == 'link':
+                    self._deploy(rec, agent, 'auto', txn, update=True)
+        return {'backup': str(backup), 'count': len(plan['ready']), 'state': self._state(data, self._files)}
+
     def _run(self, data, peer, txn, op, payload):
+        if op in ('migration_preview', 'migration_apply'):
+            return self._migrate(data, txn, op, payload)
         if op != 'distribute':
             require(op in ('detail', 'history', 'rollback', 'delete', 'tags'), 'invalid_input',
                     'Unsupported shared operation')

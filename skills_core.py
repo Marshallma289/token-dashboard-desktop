@@ -527,6 +527,8 @@ class SkillLibrary:
                 for p in target.parent.iterdir()), 'target_exists', f'Existing target is not owned: {target}')
 
     def _install(self, root, rec, txn, mode, *, change=False, source=None):
+        if self.agent == 'antigravity':
+            mode = 'copy'
         skill_id = rec['id']
         source = self._files / skill_id if source is None else source
         target = self._target(root, skill_id)

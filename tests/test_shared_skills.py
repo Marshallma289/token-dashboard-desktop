@@ -95,6 +95,80 @@ class SharedSkillsTests(TestCase):
         self.apply(self.change(codex='copy'))
         self.assertTrue(self.codex.exists())
 
+    def test_antigravity_never_links_even_on_explicit_request(self):
+        for mode in ('auto', 'link'):
+            state = self.apply(self.change(antigravity=mode))['state']
+            self.assertEqual(state['skills'][0]['targets']['antigravity']['status'], 'copy')
+            self.assertFalse(linked((self.root / 'agy/alpha').lstat()))
+        local = SkillLibrary(self.lib.data_dir, 'antigravity')
+        self.apply(self.change(antigravity='off'))
+        local.import_path(self.src)
+        self.assertTrue(local.action('install', {'id': 'alpha', 'mode': 'link'})['ok'])
+        self.assertFalse(linked((self.root / 'agy/alpha').lstat()))
+
+    def migration_fixture(self):
+        cc = self.root / 'ccswitch'
+        central = cc / 'skills/beta'
+        central.mkdir(parents=True)
+        content = '---\nname: beta\n---\noriginal'
+        (central / 'SKILL.md').write_text(content)
+        with closing(sqlite3.connect(cc / 'cc-switch.db')) as db:
+            db.execute('CREATE TABLE skills(directory,repo_owner,repo_name,repo_branch,readme_url,'
+                       'enabled_codex,enabled_agy,enabled_claude)')
+            db.execute("INSERT INTO skills VALUES('beta','test','demo','main',"
+                       "'https://github.com/test/demo/blob/main/f/beta/SKILL.md',1,1,0)")
+            db.commit()
+        link = self.codex.parent / 'beta'
+        link.parent.mkdir(parents=True)
+        try:
+            link_directory(central, link)
+        except OSError:
+            self.skipTest('Directory links unavailable')
+        copy = self.root / 'agy/beta'
+        copy.mkdir(parents=True)
+        (copy / 'SKILL.md').write_text(content)
+        service = SkillsService(self.lib.data_dir)
+        def call(op, **payload):
+            return service.dispatch(dict(agent='shared', op='migration_' + op, payload=payload))
+        return central, link, copy, call
+
+    def test_migrate_verified_targets_backup_and_replay(self):
+        central, link, copy, call = self.migration_fixture()
+        plan = call('preview', path=str(central.parent))
+        self.assertTrue(link.samefile(central))
+        self.assertEqual(plan['ready'][0]['source']['subdir'], 'f/beta')
+        self.assertEqual(set(plan['ready'][0]['targets']), {'codex', 'antigravity'})
+        args = dict(preview_id=plan['preview_id'], confirm=True)
+        with self.assertRaises(InvalidSkillsRequest):
+            call('apply', preview_id=plan['preview_id'], confirm=1)
+        result = call('apply', **args)
+        self.assertEqual(result['count'], 1)
+        self.assertTrue(link.samefile(self.lib.skill_path('beta')))
+        self.assertFalse(link.samefile(central))
+        self.assertFalse(linked(copy.lstat()))
+        backup = Path(result['backup'])
+        self.assertTrue((backup / 'manifest.json').is_file())
+        self.assertEqual((backup / 'files/beta/SKILL.md').read_bytes(), (central / 'SKILL.md').read_bytes())
+        with self.assertRaises(InvalidSkillsRequest):
+            call('apply', **args)
+        self.assertFalse(call('preview', path=str(central.parent))['ready'])
+
+    def test_migration_rechecks_copy_and_rolls_back_partial_link_swap(self):
+        central, link, copy, call = self.migration_fixture()
+        plan = call('preview', path=str(central.parent))
+        (copy / 'SKILL.md').write_text('local')
+        with self.assertRaises(InvalidSkillsRequest):
+            call('apply', preview_id=plan['preview_id'], confirm=True)
+        self.assertFalse(call('preview', path=str(central.parent))['ready'])
+        self.assertEqual((copy / 'SKILL.md').read_text(), 'local')
+        (copy / 'SKILL.md').write_bytes((central / 'SKILL.md').read_bytes())
+        plan = call('preview', path=str(central.parent))
+        with patch.object(SharedLibrary, '_state', side_effect=OSError):
+            with self.assertRaises(InvalidSkillsRequest):
+                call('apply', preview_id=plan['preview_id'], confirm=True)
+        self.assertTrue(link.samefile(central))
+        self.assertEqual([s['id'] for s in self.lib.state()['skills']], ['alpha'])
+
     def test_discovery_does_not_take_over_external_link(self):
         central = self.root / 'ccswitch' / 'skills' / 'alpha'
         central.mkdir(parents=True)

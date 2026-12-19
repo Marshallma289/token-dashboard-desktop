@@ -266,7 +266,8 @@
 
   function sharedToolbar(ws) {
     const sources = list(ws.data.sources);
-    return `<div class="shared-guide"><span>导入一次，按工具启用。更新或回滚会同步到受管安装，外部安装受保护。</span>
+    return `<div class="shared-guide"><span>点击开关直接启停。更新和回滚同步到所有已启用的工具。Antigravity 始终使用副本。</span>
+      ${btn('迁移 CC Switch', 'shared-migrate', { disabled: !!ws.busy })}
       <div class="skills-actions">${sources.map((s, i) => btn(`从 ${agents[s.name] || s.name} 导入`, 'shared-source', { value: String(i), title: s.path, glyph: 'download' })).join('')}${ws.data.discovered?.length ? btn('发现本机技能 · ' + ws.data.discovered.length, 'shared-discover') : ''}${btn('查看目录', 'shared-paths')}</div></div>`;
   }
 
@@ -292,7 +293,7 @@
         const label = cellNames[cell.status];
         const locked = !canChange(cell) || skill.modified;
         return `<td><button type="button" class="shared-cell" data-skill-action="shared-toggle" data-value="${esc(id)}" data-target="${agent}"
-          aria-label="${esc(title)} · ${targetNames[agent]} · ${label}" title="${esc(cell.path)}" aria-pressed="${activeCell(cell)}" ${locked || ws.busy ? 'disabled' : ''}>${activeCell(cell) ? icon('check') : ''}${label}</button></td>`;
+          aria-label="${esc(title)} · ${targetNames[agent]} · ${label}" title="${esc(cell.path)}" ${locked ? '' : `role="switch" aria-checked="${activeCell(cell)}"`} ${locked || ws.busy ? 'disabled' : ''}>${locked ? '' : '<span class="shared-track" aria-hidden="true"></span>'}${label}</button></td>`;
       }).join('');
       return `<tr><th scope="row"><div class="shared-name"><input type="checkbox" data-skill-selection="${esc(id)}" aria-label="选择 ${esc(title)}" ${ws.selection.has(id) ? 'checked' : ''}>
         <div><button type="button" class="skills-title-btn" data-skill-action="detail" data-value="${esc(id)}" title="${esc(skill.description)}">${esc(title)}</button>
@@ -302,21 +303,126 @@
     return `<div class="shared-scroll" tabindex="0" role="region" aria-label="跨工具技能列表"><table class="shared-grid"><thead><tr><th scope="col">技能</th>${headers}<th scope="col">操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
-  function editTargets(ws, items, target = '') {
+  async function toggleTarget(ws, skill, agent) {
+    if (ws.busy || !skill || skill.modified || !canChange(skill.targets[agent])) return;
+    const id = idOf(skill);
+    const mode = activeCell(skill.targets[agent]) ? 'off' : 'auto';
+    const scroll = host.querySelector('.shared-scroll');
+    const left = scroll.scrollLeft, top = scroll.scrollTop;
+    ws.busy = '正在调整 ' + targetNames[agent] + '…';
+    scroll.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    try {
+      const change = { id, revision: skill.revision, targets: { [agent]: mode } };
+      const result = await request('shared', 'distribute', { changes: [change], confirm: true });
+      ws.data = result.state;
+      ws.error = result.warning || '';
+      ws.notice = `${nameOf(skill)} · ${targetNames[agent]} ${mode === 'off' ? '已停用，库内版本保留' : '已启用'}`;
+      say(ws.notice);
+    } catch (error) {
+      ws.error = error.message;
+      ws.notice = '';
+      await loadState(ws);
+    } finally {
+      ws.busy = '';
+      paint(ws);
+      const grid = host.querySelector('.shared-scroll');
+      if (ws === current() && grid) {
+        grid.scrollTo(left, top);
+        grid.querySelector(`[data-target="${agent}"][data-value="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function migrateCC(ws) {
+    const source = ws.data.sources.find(s => s.name.startsWith('CC Switch')) || ws.data.sources.find(s => s.name === '.agents');
+    showModal('迁移 CC Switch', `<p>选择 CC Switch 的 skills 文件夹。预览会核对 GitHub 来源、工具开关和现有文件。</p>
+      ${field('技能目录', 'path', { value: source?.path, required: true })}
+      ${importPicker('local') ? btn('选择文件夹', 'import-browse', { value: 'local' }) : ''}`, {
+      label: '预览迁移', submit: async form => {
+        const plan = await request('shared', 'migration_preview', { path: fieldValue(form, 'path') });
+        const reasons = { modified: '本地有改动', missing: '已启用但找不到安装', duplicate_id: '重名、已受管或版本不同', shared_conflict: '归属冲突' };
+        const rows = plan.ready.map(item => {
+          const targets = Object.entries(item.targets).map(([a, d]) => targetNames[a] +
+            (a === 'antigravity' || d.mode === 'copy' ? '（副本）' : '（链接优先）'));
+          return `<li><div><strong>${esc(item.id)}</strong><span>${esc(targets.join('、') || '仅入库')}</span>
+            <small>${item.source.kind === 'github' ? esc(githubLabel(item.source)) : '本地来源，未绑定 GitHub'}</small></div></li>`;
+        });
+        const skipped = plan.skipped.map(item => `<li>${esc(item.id)} · ${esc(reasons[item.reason] || '无法验证文件或目录')}</li>`);
+        const count = plan.ready.reduce((n, r) => n + Object.keys(r.targets).length, 0);
+        showModal('确认迁移', `<p>${plan.ready.length} 项技能 · ${count} 处安装 · 跳过 ${skipped.length} 项</p>
+          <p>${esc(plan.folder)}</p><p>请先退出 CC Switch。看板会先备份文件与安装关系，再替换链接、接管相同副本。原库和数据库保留，之后请勿再用 CC Switch 同步这些技能，以免覆盖部署。</p>
+          ${skipped.length ? `<details open><summary>保留原状</summary><ul>${skipped.join('')}</ul></details>` : ''}
+          <ul class="skills-records">${rows.join('')}</ul>`, !rows.length ? {} : {
+          label: '备份并接管', submit: async () => {
+            const result = await request('shared', 'migration_apply', { preview_id: plan.preview_id, confirm: true });
+            ws.data = result.state;
+            ws.selection.clear();
+            ws.updates.clear();
+            ws.error = result.warning || '';
+            ws.notice = `已迁移 ${result.count} 项技能，跳过 ${skipped.length} 项。备份位置 ${result.backup}`;
+            paint(ws);
+          }
+        });
+      }
+    });
+  }
+
+  function previewBatch(ws) {
+    const selection = selectedItems(ws);
+    const items = (selection.length ? selection : getResults(ws).items).filter(s => hasUpdate(ws, s));
+    return modalRead(ws, '批量更新', async stillOpen => {
+      if (items.length > 20) throw new Error('每次最多预览 20 项，请勾选要更新的技能。');
+      const tickets = [], blocks = [];
+      for (const skill of items) {
+        if (!stillOpen()) return;
+        const id = idOf(skill);
+        try {
+          const result = await request('shared', 'update_preview', { id });
+          if (result.local_modified || skill.modified) throw new Error('本地有改动，请单独核对。');
+          if (!result.update_token) throw new Error('无需更新');
+          tickets.push({ id, update_token: result.update_token, confirm: true });
+          blocks.push(`<label class="skills-check-row"><input type="checkbox" checked name="ids" value="${esc(id)}">
+            ${esc(nameOf(skill))} · ${esc(text(result.revision).slice(0, 12))}</label>
+            <details class="skills-document"><summary>${result.changes.length} 个文件有变化${result.truncated ? '（预览有省略）' : ''}</summary>
+            <div class="skills-diff">${result.changes.map(c => `<strong>${esc(c.path)}</strong><pre>${esc(c.diff || '无法显示差异')}</pre>`).join('')}</div></details>`);
+        } catch (error) { blocks.push(`<p>${esc(id)} · ${esc(error.message)}</p>`); }
+      }
+      if (!stillOpen()) return;
+      showModal('批量更新', '<p>逐项应用勾选的版本，并同步到启用的工具。单项失败时保留其原版本，继续处理其他项。</p>' + blocks.join(''), !tickets.length ? {} : {
+        label: '更新勾选项', submit: async form => {
+          const ids = form.getAll('ids');
+          if (!ids.length) throw new Error('请选择要更新的技能。');
+          const failed = [];
+          for (const ticket of tickets.filter(t => ids.includes(t.id))) {
+            try {
+              await request('shared', 'apply_update', ticket);
+              ws.updates.delete(ticket.id);
+            } catch (error) { failed.push(ticket.id + ' · ' + error.message); }
+          }
+          ws.notice = `已更新 ${ids.length - failed.length} 项，失败 ${failed.length} 项。`;
+          ws.error = failed.join('，');
+          await loadState(ws);
+        }
+      });
+    }, '正在逐项核对上游版本和文件差异…');
+  }
+
+  function editTargets(ws, items) {
     const batch = items.length > 1;
     const actions = { keep: '保持现状', auto: '自动启用', link: '使用链接', copy: '复制文件', off: '停用' };
-    const fields = targetKeys.filter(a => !target || a === target).map(a => {
+    const fields = targetKeys.map(a => {
       const cells = items.map(s => s.targets[a]);
       const locked = items.filter(s => !canChange(s.targets[a]) || s.modified).length;
       const status = batch ? `可调整 ${items.length - locked} 项，跳过 ${locked} 项` : cells[0].status === 'off' ? '未启用' : cellNames[cells[0].status];
-      const initial = !target ? 'keep' : activeCell(cells[0]) ? 'off' : 'auto';
+      const initial = 'keep';
       const path = batch ? ws.data.agents[a].root : cells[0].path;
-      const choices = Object.entries(actions).filter(([mode]) => mode !== 'off' || cells.some(c => c.managed));
+      const choices = Object.entries(actions).filter(([mode]) =>
+        !(a === 'antigravity' && mode === 'link') && (mode !== 'off' || cells.some(c => c.managed)));
       return `<label class="shared-field"><span><strong>${targetNames[a]}</strong> · ${status}<small>${esc(path)}</small></span><select name="${a}" ${locked === items.length ? 'disabled' : ''}>${choices.map(([m, name]) => option(m, name, initial)).join('')}</select></label>`;
     }).join('');
     const heading = batch ? `批量管理 ${items.length} 项技能` : `管理 ${nameOf(items[0])}`;
     showModal(heading, `${batch ? `<details><summary>查看选中技能</summary><p>${items.map(s => esc(nameOf(s))).join('、')}</p></details>` : ''}
-      <p>自动启用优先创建链接，无法链接时复制。停用只移除统一库部署的文件，保留库内版本。</p>${fields}`, {
+      <p>自动启用优先创建链接，无法链接时复制。Antigravity 始终复制。停用保留库内版本。</p>${fields}`, {
       label: '应用更改', submit: async form => {
         const changes = [];
         for (const skill of items) {
@@ -325,7 +431,8 @@
             const mode = form.get(a);
             const cell = skill.targets[a];
             if (!mode || mode === 'keep' || skill.modified || !canChange(cell) || mode === cell.status
-                || (mode === 'auto' && activeCell(cell)) || (mode === 'off' && !cell.managed)) continue;
+                || (mode === 'auto' && activeCell(cell) && !(a === 'antigravity' && cell.status === 'link'))
+                || (mode === 'off' && !cell.managed)) continue;
             targets[a] = mode;
           }
           if (Object.keys(targets).length) changes.push({ id: idOf(skill), revision: skill.revision, targets });
@@ -378,8 +485,12 @@
     const selected = selectedItems(ws, items);
     const all = selected.length === items.length && items.length > 0;
     const disabled = !!ws.busy;
-    if (ws.agent === 'shared') return btn(all ? '取消全选' : '全选结果', 'batch-select', { disabled })
-      + (selected.length ? btn('批量管理 · ' + selected.length, 'shared-batch', { tone: 'primary', disabled }) : '');
+    if (ws.agent === 'shared') {
+      const updates = (selected.length ? selected : items).filter(item => hasUpdate(ws, item));
+      return btn(all ? '取消全选' : '全选结果', 'batch-select', { disabled })
+        + (selected.length ? btn('批量管理 · ' + selected.length, 'shared-batch', { tone: 'primary', disabled }) : '')
+        + (updates.length ? btn('预览批量更新 · ' + updates.length, 'shared-updates', { disabled, tone: 'primary' }) : '');
+    }
     return `${btn(all ? '取消全选' : '全选结果', 'batch-select', { disabled })}${selected.length ? `<span class="skills-count">已选 ${selected.length} 项</span>${btn('清空选择', 'batch-clear', { disabled })}${btn('批量安装', 'batch-install', { disabled: disabled || !selected.some(canInstall) })}${btn('批量停用', 'batch-disable', { disabled: disabled || !selected.some(canDisable) })}${btn('批量删除', 'batch-delete', { tone: 'danger-quiet', disabled })}` : ''}`;
   }
   function paintSelection(ws) {
@@ -832,7 +943,7 @@
     });
   }
 
-  const activityNames = { distribute: '跨工具部署', install: '安装', disable: '停用', delete: '删除', tags: '编辑标签', preset_save: '保存预设', preset_apply: '启停预设成员', preset_delete: '删除预设', import_selected: '导入技能', apply_update: '应用更新', rollback: '回滚版本', root: '设置目录', export: '导出技能', backup_create: '创建备份', backup_restore: '恢复备份', sync_connect: '设置同步连接', sync_push: '推送同步', sync_pull: '拉取同步', sync_resolve: '处理同步冲突' };
+  const activityNames = { migration_apply: '迁移 CC Switch', distribute: '跨工具部署', install: '安装', disable: '停用', delete: '删除', tags: '编辑标签', preset_save: '保存预设', preset_apply: '启停预设成员', preset_delete: '删除预设', import_selected: '导入技能', apply_update: '应用更新', rollback: '回滚版本', root: '设置目录', export: '导出技能', backup_create: '创建备份', backup_restore: '恢复备份', sync_connect: '设置同步连接', sync_push: '推送同步', sync_pull: '拉取同步', sync_resolve: '处理同步冲突' };
   function showActivity(ws) {
     const title = `${agents[ws.agent]} · 活动日志`;
     return modalRead(ws, title, async stillOpen => {
@@ -972,6 +1083,8 @@
       return;
     }
     if (ws.agent === 'shared' && ws.data) {
+      if (action === 'shared-migrate') return migrateCC(ws);
+      if (action === 'shared-updates') return previewBatch(ws);
       if (action === 'shared-source') {
         const source = ws.data.sources[Number(value)];
         return modalRead(ws, '扫描技能目录', stillOpen => showCandidates(ws, 'local', { path: source.path }, stillOpen), '正在读取技能并校验文件…');
@@ -992,9 +1105,8 @@
         return showModal('工具安装目录', '<dl class="skills-meta">' + paths.join('') + '</dl><p>Codex、Hermes 和 Antigravity 沿用各工作区的设置。启用技能时才创建缺少的目录。</p>');
       }
       if (action === 'shared-batch') return editTargets(ws, selectedItems(ws));
-      if (action === 'shared-edit' || action === 'shared-toggle') {
-        return editTargets(ws, [selectedSkill(ws, value)], control.dataset.target);
-      }
+      if (action === 'shared-toggle') return toggleTarget(ws, selectedSkill(ws, value), control.dataset.target);
+      if (action === 'shared-edit') return editTargets(ws, [selectedSkill(ws, value)]);
     }
     if (action === 'activity') return showActivity(ws);
     if (action === 'activity-export') return exportActivity(ws);
@@ -1145,7 +1257,7 @@
     if (action === 'adopt') return showImport(ws, 'local', { path: skill.path });
     if (action === 'update') return showUpdate(ws, skill);
     if (action === 'history') return showHistory(ws, skill);
-    if (action === 'install' && canInstall(skill)) return showModal(`安装「${name}」`, `<p>安装到 ${agents[ws.agent]} 的全局技能目录。</p><label class="skills-field"><span>部署方式</span><select name="mode"><option value="copy">复制文件</option><option value="link">符号链接</option></select></label>`, { label: '确认安装', submit: form => change(ws, 'install', { id, mode: form.get('mode') }, '已安装技能。') });
+    if (action === 'install' && canInstall(skill)) return showModal(`安装「${name}」`, `<p>安装到 ${agents[ws.agent]} 的全局技能目录。</p><label class="skills-field"><span>部署方式</span><select name="mode"><option value="copy">复制文件</option>${ws.agent === 'antigravity' ? '' : '<option value="link">符号链接</option>'}</select></label>`, { label: '确认安装', submit: form => change(ws, 'install', { id, mode: form.get('mode') }, '已安装技能。') });
     if (action === 'disable' && canDisable(skill)) return confirmAction('停用技能', `从 ${agents[ws.agent]} 的安装目录移除「${name}」，技能库中的副本仍保留。`, () => change(ws, 'disable', { id }, '已停用技能。'), { label: '确认停用' });
     if (action === 'delete') return confirmAction('删除技能', `从 ${agents[ws.agent]} 的技能库删除「${name}」，并移除它的受管安装和预设成员资格。`, () => change(ws, 'delete', { id }, '已删除技能。'), { label: '确认删除', danger: true });
     if (action === 'tags') return showModal(`编辑标签 · ${name}`, field('标签（用逗号分隔）', 'tags', { value: tagsOf(skill).join(', ') }), { label: '保存标签', submit: form => change(ws, 'tags', { id, tags: [...new Set(fieldValue(form, 'tags').split(/[,，]/).map(value => value.trim()).filter(Boolean))] }, '已保存标签。') });

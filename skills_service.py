@@ -34,9 +34,10 @@ _CORE_OPS = frozenset({"detail", "history", "root", "install", "disable", "delet
                        "update", "preset_save", "preset_apply", "preset_delete"})
 _READ_OPS = frozenset({"state", "detail", "history", "backup_list", "sync_status", "activity", "activity_export",
                        "autosync_status", "github_source", "github_discover", "skill_automation"})
-OPS = {"distribute"} | (_CORE_OPS | _SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | _AUTOSYNC_OPS |
+_SHARED_OPS = {"distribute", "migration_preview", "migration_apply"}
+OPS = _SHARED_OPS | (_CORE_OPS | _SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | _AUTOSYNC_OPS |
        _AUTOMATION_OPS | _READ_OPS | {"install_manager"})
-_AUDITED_OPS = OPS - _READ_OPS - {"local_preview", "archive_preview", "github_preview", "market",
+_AUDITED_OPS = OPS - _READ_OPS - {"migration_preview", "local_preview", "archive_preview", "github_preview", "market",
                                   "check_updates", "update_preview", "github_status", "translate_descriptions"}
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 _REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -49,6 +50,7 @@ _DISPLAY_NAME = re.compile(r"\w[\w .-]{0,119}\Z")
 # Only these trusted codes are used to select public text. Neither str(error)
 # nor structured details from handlers are safe to serialize indiscriminately.
 _PUBLIC_ERRORS = {
+    "cc_invalid": "未找到可读取的 CC Switch 技能记录。请核对 skills 目录及旁边的 cc-switch.db。",
     "shared_conflict": "目标目录已有同名技能或受保护文件。请刷新并核对安装位置。",
     "shared_stale": "技能版本、目录或部署状态已变化，请刷新后重试。",
     "unsafe_path": "Choose a regular local path without links, network drives, or device names.",
@@ -358,12 +360,12 @@ class SkillsService:
             raise InvalidSkillsRequest("invalid_payload")
 
         if agent == "shared":
-            if op not in (_SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | {
+            if op not in (_SHARED_OPS | _SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | {
                     "state", "distribute", "detail", "history", "rollback", "delete", "tags",
                     "github_source", "github_link", "github_discover", "github_link_discovered",
                     "activity", "activity_export"}):
                 raise InvalidSkillsRequest("invalid_operation")
-        elif op == "distribute":
+        elif op in _SHARED_OPS:
             raise InvalidSkillsRequest("invalid_operation")
 
         if op == "translate_descriptions":

@@ -991,7 +991,10 @@ html { scrollbar-color: var(--border-strong) transparent; }
 .shared-name small, .shared-field small { display: block; color: var(--text-muted); font-size: 12px; font-weight: 400; margin-top: 3px; }
 .shared-name input { width: 16px; height: 16px; accent-color: var(--accent); }
 .shared-cell { display: inline-flex; justify-content: center; align-items: center; gap: 3px; min-width: 72px; min-height: 36px; border-radius: 7px; background: transparent; color: var(--text-soft); border: 1px solid var(--border); font-size: 13px; }
-.shared-cell[aria-pressed="true"], .shared-cell:hover:enabled { color: var(--accent-strong); background: var(--accent-soft); border-color: var(--border-strong); }
+.shared-cell[aria-checked="true"], .shared-cell:hover:enabled { color: var(--accent-strong); background: var(--accent-soft); border-color: var(--border-strong); }
+.shared-track { display: inline-flex; width: 26px; height: 16px; border-radius: 12px; background: var(--text-muted); align-items: center; padding: 2px; box-sizing: border-box; }
+.shared-track::before { content: ""; background: white; width: 12px; height: 12px; border-radius: 50%; }
+.shared-cell[aria-checked="true"] .shared-track { background: var(--accent); justify-content: flex-end; }
 .shared-cell:disabled { border-color: transparent; color: var(--text-muted); opacity: 1; }
 .shared-cell svg { width: 15px; }
 .shared-field { padding: 12px 0; border-top: 1px solid var(--border); }

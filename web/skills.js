@@ -104,10 +104,136 @@
   const workspaces = Object.fromEntries(Object.keys(agents).map(agent => [agent, {
     agent, view: 'library', data: null, busy: '', loadError: '', notice: '', error: '',
     query: '', source: '', tag: '', filter: 'all', preset: '', updates: new Map(), selection: new Set(), lastImport: [],
-    market: { query: '', board: 'hot', items: null, pending: false, error: '' },
+    market: { query: '', board: 'all', items: null, pending: false, error: '' },
     backups: null, sync: null, conflict: null, autoSync: null, resolvedConflict: '', rootInfo: null, readErrors: {}, pending: new Set(),
     automation: null, translations: new Map(), translationError: '', translationRetry: 0
   }]));
+  const githubAuth = { loaded: false, authenticated: false, login: '', rate_limit: null, pollTimer: null, flow: null };
+  function clearGitHubPoll() {
+    if (githubAuth.pollTimer) { clearTimeout(githubAuth.pollTimer); githubAuth.pollTimer = null; }
+  }
+  function formatRateLimit(rl) {
+    if (!rl || !Number.isFinite(rl.limit) || !Number.isFinite(rl.remaining)) return '暂未获取';
+    const reset = rl.reset ? `（重置：${new Date(rl.reset * 1000).toLocaleTimeString('zh-CN', { hour12: false })}）` : '';
+    return `${rl.remaining.toLocaleString('zh-CN')} / ${rl.limit.toLocaleString('zh-CN')}${reset}`;
+  }
+  function githubAuthButton() {
+    if (githubAuth.authenticated && githubAuth.login) {
+      const rl = githubAuth.rate_limit;
+      const quota = rl && Number.isFinite(rl.remaining) && Number.isFinite(rl.limit) ? ` · 配额 ${rl.remaining}/${rl.limit}` : '';
+      return btn(`GitHub · @${githubAuth.login}`, 'github-oauth', { title: `已绑定 @${githubAuth.login}${quota}` });
+    }
+    return btn('绑定 GitHub', 'github-oauth', { title: '绑定 GitHub 账号可将 API 配额从 60 次/小时提升至 5,000 次/小时' });
+  }
+  async function loadGitHubAuth(refresh = false) {
+    try {
+      const result = await request(current().agent, 'github_auth_status', refresh ? { refresh: true } : {});
+      githubAuth.loaded = true;
+      githubAuth.authenticated = result?.authenticated === true;
+      githubAuth.login = text(result?.login);
+      githubAuth.rate_limit = result?.rate_limit ?? null;
+      if (opened && host) render();
+      return result;
+    } catch (_) {
+      return null;
+    }
+  }
+  function openGitHubDevicePage(url = 'https://github.com/login/device') {
+    const safeUrl = /^https:\/\/github\.com\/login\/device(?:[/?#]|$)/.test(url) ? url : 'https://github.com/login/device';
+    const bridge = window.pywebview?.api;
+    if (typeof bridge?.open_github_device_page === 'function') {
+      void bridge.open_github_device_page();
+      return;
+    }
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
+  }
+  function renderGitHubAuthBody(extraNote = '') {
+    if (githubAuth.flow) {
+      const flow = githubAuth.flow;
+      return `<p>请在浏览器打开 GitHub 设备授权页，并输入下方验证码（仅申请公开只读身份，不获取任何仓库写权限）：</p>
+        <div class="skills-device-code" aria-label="设备授权验证码">${esc(flow.user_code)}</div>
+        <div class="skills-actions">${btn('复制验证码', 'github-oauth-copy', { value: flow.user_code })}${btn('打开 GitHub 授权页', 'github-oauth-open', { value: flow.verification_uri, tone: 'primary' })}</div>
+        <p class="skills-muted" id="skillsGithubPollStatus">${esc(extraNote || '正在等待浏览器确认授权…')}</p>`;
+    }
+    if (githubAuth.authenticated && githubAuth.login) {
+      return `<dl class="skills-meta">
+        <div><dt>已绑定账号</dt><dd><strong>@${esc(githubAuth.login)}</strong></dd></div>
+        <div><dt>API 剩余配额</dt><dd>${esc(formatRateLimit(githubAuth.rate_limit))}</dd></div>
+      </dl>
+      <p class="skills-muted">令牌通过系统凭据加密仅保存在本机，且仅发送至 <code>api.github.com</code>。解绑后回退为匿名 60 次/小时。</p>
+      <div class="skills-actions">${btn('刷新配额', 'github-oauth-refresh', { glyph: 'refresh' })}${btn('解绑账号', 'github-oauth-logout', { tone: 'danger-quiet' })}</div>`;
+    }
+    return `<p>匿名访问 GitHub API 仅 <strong>60 次/小时</strong>（且与代理出口共享）。通过 GitHub 官方设备码授权绑定账号后，配额提升至 <strong>5,000 次/小时</strong>。</p>
+      <p class="skills-muted">仅申请公开只读身份，不获取任何仓库读写权限；令牌通过系统凭据加密仅保存在本机。</p>
+      ${githubAuth.rate_limit ? `<dl class="skills-meta"><div><dt>当前匿名配额</dt><dd>${esc(formatRateLimit(githubAuth.rate_limit))}</dd></div></dl>` : ''}
+      <div class="skills-actions">${btn('开始授权绑定', 'github-oauth-start', { tone: 'primary' })}</div>`;
+  }
+  async function showGitHubAuthModal(ws, { refresh = false } = {}) {
+    clearGitHubPoll();
+    githubAuth.flow = null;
+    const title = 'GitHub 账号绑定';
+    if (refresh || !githubAuth.loaded) {
+      await modalRead(ws, title, async stillOpen => {
+        await loadGitHubAuth(true);
+        if (!stillOpen()) return;
+        showModal(title, renderGitHubAuthBody());
+      }, '正在读取 GitHub 绑定状态…');
+      return;
+    }
+    showModal(title, renderGitHubAuthBody());
+  }
+  function scheduleGitHubPoll(ws, flowId, intervalSec) {
+    clearGitHubPoll();
+    const delay = Math.max(1, Math.min(60, Number(intervalSec) || 5)) * 1000;
+    githubAuth.pollTimer = setTimeout(async () => {
+      if (!dialog.open || !githubAuth.flow || githubAuth.flow.flow_id !== flowId) return;
+      try {
+        const res = await request(ws.agent, 'github_auth_poll', { flow_id: flowId });
+        if (!dialog.open || !githubAuth.flow || githubAuth.flow.flow_id !== flowId) return;
+        if (res?.status === 'authorized') {
+          clearGitHubPoll();
+          githubAuth.flow = null;
+          githubAuth.loaded = true;
+          githubAuth.authenticated = true;
+          githubAuth.login = text(res.login);
+          githubAuth.rate_limit = res.rate_limit ?? null;
+          paint(ws);
+          showModal('GitHub 账号绑定', renderGitHubAuthBody());
+          say(`已绑定 GitHub 账号 @${githubAuth.login}`);
+          return;
+        }
+        if (res?.status === 'expired' || res?.status === 'denied') {
+          clearGitHubPoll();
+          githubAuth.flow = null;
+          showModal('GitHub 账号绑定', renderGitHubAuthBody() + note(res.status === 'denied' ? '已取消 GitHub 授权。' : '授权验证码已过期，请重新发起绑定。', 'alert'));
+          return;
+        }
+        scheduleGitHubPoll(ws, flowId, res?.interval ?? intervalSec);
+      } catch (error) {
+        if (!dialog.open || !githubAuth.flow || githubAuth.flow.flow_id !== flowId) return;
+        const statusEl = dialog.querySelector('#skillsGithubPollStatus');
+        if (statusEl) statusEl.textContent = `轮询暂未成功（${error.message}），正在重试…`;
+        scheduleGitHubPoll(ws, flowId, Math.max(5, intervalSec));
+      }
+    }, delay);
+  }
+  async function startGitHubOAuth(ws) {
+    clearGitHubPoll();
+    const title = 'GitHub 账号绑定';
+    await modalRead(ws, title, async stillOpen => {
+      const res = await request(ws.agent, 'github_auth_start', {});
+      if (!stillOpen()) return;
+      githubAuth.flow = {
+        flow_id: text(res.flow_id),
+        user_code: text(res.user_code),
+        verification_uri: text(res.verification_uri) || 'https://github.com/login/device',
+        interval: Number(res.interval) || 5
+      };
+      showModal(title, renderGitHubAuthBody());
+      scheduleGitHubPoll(ws, githubAuth.flow.flow_id, githubAuth.flow.interval);
+    }, '正在向 GitHub 请求设备授权码…');
+  }
+
   let active = 'codex';
   let host;
   let dialog;
@@ -512,7 +638,7 @@
     const market = ws.market;
     return `<form class="skills-toolbar" data-skill-form="market">
       <label class="skills-search">${icon('search')}<span class="skills-visually-hidden">搜索市场</span><input name="query" type="search" maxlength="200" value="${esc(market.query)}" placeholder="搜索 skills.sh 市场" autocomplete="off"></label>
-      <label class="skills-visually-hidden" for="skillsMarketBoard">市场榜单</label><select id="skillsMarketBoard" name="board">${option('hot', '热门', market.board)}${option('trending', '趋势', market.board)}${option('all', '总榜', market.board)}</select>
+      <label class="skills-visually-hidden" for="skillsMarketBoard">市场榜单</label><select id="skillsMarketBoard" name="board">${option('all', '总榜', market.board)}${option('trending', '趋势', market.board)}${option('hot', '热门', market.board)}</select>
       <button type="submit" class="skills-btn skills-primary">搜索市场</button>
     </form>${market.error ? note(market.error, 'alert') : ''}${market.pending ? loading('正在读取市场…') : market.items === null ? '' : market.items.length ? `<p class="skills-result-count">${market.items.length} 条结果</p><div class="skills-card-grid">${market.items.map((item, i) => `<article class="skills-card skills-market-card"><div class="skills-card-head"><span class="skills-card-icon">${icon('package')}</span><h3>${esc(nameOf(item))}</h3></div><p>${esc(item.source || 'skills.sh')}${Number.isFinite(item.installs) ? ` <span aria-hidden="true">·</span> ${item.installs.toLocaleString('zh-CN')} 次安装` : ''}</p>${btn('预览导入', 'market-import', { value: i, glyph: 'arrow', disabled: !item.url || !!ws.busy })}</article>`).join('')}</div>` : empty('没有匹配的市场技能')}`;
   }
@@ -590,7 +716,7 @@
     const root = rootPath(ws.data?.root ?? ws.rootInfo);
     host.innerHTML = `<div class="skills-context">
       <div class="skills-context-name"><span class="skills-agent-icon">${icon(active === 'shared' ? 'layers' : active === 'codex' ? 'terminal' : active === 'hermes' ? 'hermes' : 'antigravity')}</span><div><h2 title="${esc(root || '')}">${active === 'shared' ? '统一技能库' : agents[active] + ' 全局工作区'}</h2></div></div>
-      <div class="skills-context-tools"><div class="skills-segment" role="group" aria-label="全局工作区">${Object.entries(agents).map(([key, label]) => `<button type="button" data-skill-action="agent" data-value="${key}" aria-pressed="${key === active}">${label}</button>`).join('')}</div>${btn('刷新', 'refresh', { glyph: 'refresh', disabled: ws.pending.has('state') || !!ws.busy })}${btn('导入技能', 'import', { glyph: 'plus', tone: 'primary', disabled: !!ws.busy })}</div>
+      <div class="skills-context-tools"><div class="skills-segment" role="group" aria-label="全局工作区">${Object.entries(agents).map(([key, label]) => `<button type="button" data-skill-action="agent" data-value="${key}" aria-pressed="${key === active}">${label}</button>`).join('')}</div>${githubAuthButton()}${btn('刷新', 'refresh', { glyph: 'refresh', disabled: ws.pending.has('state') || !!ws.busy })}${btn('导入技能', 'import', { glyph: 'plus', tone: 'primary', disabled: !!ws.busy })}</div>
     </div>
     <nav class="skills-nav" aria-label="技能管理页面">${Object.entries(active === 'shared' ? sharedViews : views).map(([key, label]) => `<button type="button" data-skill-action="view" data-value="${key}" ${key === ws.view ? 'aria-current="page"' : ''}><span>${label}</span>${ws.data && key in counts ? `<span class="skills-count">${counts[key]}</span>` : ''}</button>`).join('')}</nav>
     ${ws.loadError ? `<div class="skills-retry">${note(`读取工作区失败：${ws.loadError}`, 'alert')}${btn('重试', 'refresh')}</div>` : ''}
@@ -1105,7 +1231,14 @@
           const entry = ws.data.agents[a];
           return '<div><dt>' + targetNames[a] + '</dt><dd>' + esc(entry.root) + (entry.available ? '' : ' · 不可用，请检查路径或访问权限') + '</dd></div>';
         });
-        return showModal('工具安装目录', '<dl class="skills-meta"><div><dt>统一库</dt><dd>' + esc(ws.data.root) + '</dd></div>' + paths.join('') + '</dl><p>缺少的目录会在启用时创建。</p>');
+        const canRelocate = typeof window.pywebview?.api?.set_skills_storage_directory === 'function';
+        const actionRow = canRelocate ? `<div class="skills-actions">${btn('更改技能库保存位置', 'open-skills-storage')}</div>` : '';
+        return showModal('工具安装目录', '<dl class="skills-meta"><div><dt>统一库</dt><dd>' + esc(ws.data.root) + '</dd></div>' + paths.join('') + '</dl><p>缺少的目录会在启用时创建。</p>' + actionRow);
+      }
+      if (action === 'open-skills-storage') {
+        if (dialog.open) dialog.close();
+        document.dispatchEvent(new CustomEvent('data-settings:open-skills-location'));
+        return;
       }
       if (action === 'shared-batch') return editTargets(ws, selectedItems(ws));
       if (action === 'shared-toggle') return toggleTarget(ws, selectedSkill(ws, value), control.dataset.target);
@@ -1174,6 +1307,29 @@
       });
     }
     if (action === 'check-updates') return checkUpdates(ws);
+    if (action === 'github-oauth') return showGitHubAuthModal(ws);
+    if (action === 'github-oauth-refresh') return showGitHubAuthModal(ws, { refresh: true });
+    if (action === 'github-oauth-start') return startGitHubOAuth(ws);
+    if (action === 'github-oauth-open') { openGitHubDevicePage(value); return; }
+    if (action === 'github-oauth-copy') {
+      navigator.clipboard?.writeText(value).then(() => {
+        const el = dialog.querySelector('#skillsGithubPollStatus');
+        if (el) el.textContent = `已复制验证码 ${value}，请在浏览器页面粘贴确认…`;
+      }).catch(() => {});
+      return;
+    }
+    if (action === 'github-oauth-logout') {
+      return modalRead(ws, 'GitHub 账号绑定', async stillOpen => {
+        clearGitHubPoll();
+        githubAuth.flow = null;
+        await request(ws.agent, 'github_auth_logout', {});
+        githubAuth.authenticated = false;
+        githubAuth.login = '';
+        githubAuth.rate_limit = null;
+        paint(ws);
+        if (stillOpen()) showModal('GitHub 账号绑定', renderGitHubAuthBody());
+      }, '正在解绑 GitHub 账号…');
+    }
     if (action === 'github-connect') return startGithub(ws);
     if (action === 'github-mode' && modal?.github && ['select', 'create'].includes(value)) {
       return githubRepository(ws, modal.github.title, modal.github.login, value);
@@ -1367,6 +1523,8 @@
     dialog.addEventListener('cancel', event => { if (modal?.busy) event.preventDefault(); });
     dialog.addEventListener('close', () => {
       if (dialog.open) return;
+      clearGitHubPoll();
+      githubAuth.flow = null;
       modal = null;
       const preferred = modalReturn?.isConnected && !modalReturn.disabled ? modalReturn : focusKey(modalReturn);
       (preferred || host.querySelector('[aria-current="page"]'))?.focus({ preventScroll: true });
@@ -1411,7 +1569,11 @@
     dialog.setAttribute('aria-labelledby', 'skillsDialogTitle');
     host.after(dialog);
     bind();
+    document.addEventListener('skills-storage:changed', () => {
+      if (opened) loadState(current());
+    });
     loadState(current());
+    void loadGitHubAuth(false);
     setInterval(() => {
       const ws = current();
       if (host.closest('[hidden]') || document.hidden || dialog.open || ws.busy) return;

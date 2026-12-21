@@ -82,7 +82,16 @@
               <button type="button" data-range="all">全部</button>
             </div>
           </div>
-          <label class="control-group select-group" for="sourceKindFilter"><span class="control-label">数据源</span><select id="sourceKindFilter" aria-label="按数据源筛选"><option value="all">全部</option><option value="codex">Codex</option><option value="hermes">Hermes</option><option value="antigravity">Antigravity</option></select></label>
+          <div class="control-group source-kind-group">
+            <span class="control-label">数据源</span>
+            <div id="sourceKindSwitcher" class="source-kind-switcher" role="group" aria-label="按数据源筛选">
+              <button type="button" data-source-kind="all" class="is-active" aria-pressed="true" title="全部数据源"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg><span class="source-kind-label">全部</span></button>
+              <button type="button" data-source-kind="codex" aria-pressed="false" title="Codex"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 9l3 3-3 3m5 0h3"/></svg><span class="source-kind-label">Codex</span></button>
+              <button type="button" data-source-kind="hermes" aria-pressed="false" title="Hermes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 5 13h6l-1 9 9-12h-6l1-8"/></svg><span class="source-kind-label">Hermes</span></button>
+              <button type="button" data-source-kind="antigravity" aria-pressed="false" title="Antigravity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 16-8-4-8 4 8-16Z"/></svg><span class="source-kind-label">Antigravity</span></button>
+            </div>
+            <select id="sourceKindFilter" hidden aria-hidden="true" tabindex="-1"><option value="all">全部</option><option value="codex">Codex</option><option value="hermes">Hermes</option><option value="antigravity">Antigravity</option></select>
+          </div>
           <button id="advancedFiltersButton" class="reset-button advanced-filters-button" type="button" aria-expanded="false" aria-controls="advancedFilters">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
             <span>筛选</span><span id="activeFiltersCount" class="filter-count" hidden></span>
@@ -310,6 +319,22 @@
             <div class="data-location-actions"><button id="cancelCleanupButton" class="reset-button" type="button">取消</button><button id="confirmCleanupButton" class="export-button" type="button">确认清理</button></div>
           </div>
         </div>
+      </section>
+      <section id="skillsLocationSection" class="data-settings-section data-settings-section-wide" aria-labelledby="skillsLocationTitle" hidden>
+        <div class="data-settings-section-heading"><div><h3 id="skillsLocationTitle">技能库保存位置</h3></div></div>
+        <p class="data-settings-help">统一技能库、版本历史和备份迁至新目录，并自动更新已启用的目录联接。</p>
+        <div class="data-current-location"><span class="data-settings-label">当前技能库数据目录</span><p id="skillsCurrentDirectory" class="data-path">等待读取保存位置</p></div>
+        <dl class="data-settings-facts">
+          <div><dt>技能库目录</dt><dd id="skillsLibraryPath">—</dd></div>
+          <div><dt>占用空间</dt><dd id="skillsStorageSize">—</dd></div>
+          <div><dt>统一库技能</dt><dd id="skillsSharedCount">—</dd></div>
+          <div><dt>已链接安装</dt><dd id="skillsLinkedCount">—</dd></div>
+        </dl>
+        <label class="data-settings-label" for="skillsDirectoryInput">新技能库目录（完整路径）</label>
+        <input id="skillsDirectoryInput" class="data-directory-input" type="text" autocomplete="off" spellcheck="false" placeholder="选择文件夹，或输入完整的目录路径">
+        <label class="data-settings-checkbox"><input id="skillsRemoveOldCheckbox" type="checkbox" checked><span>迁移验证通过后自动清理旧位置技能库文件</span></label>
+        <div class="data-location-actions"><button id="chooseSkillsDirectoryButton" class="reset-button" type="button">选择文件夹</button><button id="saveSkillsDirectoryButton" class="export-button" type="button">保存并迁移</button></div>
+        <p class="data-settings-note">请勿选择应用安装目录；可直接与历史数据库共用同一数据目录。</p>
       </section>
     </div>
     <p id="dataSettingsStatus" class="data-settings-status" role="status" aria-live="polite"></p>

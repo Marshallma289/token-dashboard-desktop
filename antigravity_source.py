@@ -1,6 +1,7 @@
 """Read Antigravity local transcript JSONL logs without modifying source files."""
 from __future__ import annotations
 
+from collections import Counter
 import datetime as dt
 import hashlib
 import json
@@ -8,7 +9,9 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 
 EXCLUSION = 'antigravity_no_turn_boundary'
@@ -17,6 +20,16 @@ _CONV_ID_KEY_RE = re.compile(
     r'["\']?(?:conversationId|conversation_id)["\']?\s*[:=]\s*["\']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["\']?',
     re.IGNORECASE,
 )
+_DATE_DIR_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_WIN_PATH_RE = re.compile(r'([A-Za-z]:[\\/][^\s"\'<>|;,)\]}]+)')
+_TOOL_PATH_KEYS = frozenset({
+    'Path', 'path', 'TargetFile', 'DirectoryPath', 'SearchPath',
+    'Cwd', 'cwd', 'AbsolutePath', 'ScriptPath',
+})
+_WRITE_TOOL_NAMES = frozenset({
+    'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+})
+_INVALID_SEG_CHARS = set('*?<>|"')
 
 
 def resolve_antigravity_root(path=None) -> Path:
@@ -141,6 +154,137 @@ def _workspace_label(value: Any) -> Optional[str]:
     return name or text
 
 
+def load_conversation_metadata(brain_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """Read workspace_uris and parent_conversation_id from Antigravity's summaries DB (read-only)."""
+    candidates = [brain_dir.parent / 'conversation_summaries.db']
+    if brain_dir.name.casefold() != 'brain':
+        candidates.append(brain_dir / 'conversation_summaries.db')
+    db_path = next((p for p in candidates if p.is_file()), None)
+    if db_path is None:
+        return {}
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            conn = sqlite3.connect(db_path.as_uri() + '?mode=ro&immutable=1', uri=True, timeout=2.0)
+        except sqlite3.Error:
+            conn = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=2.0)
+        conn.execute('PRAGMA query_only=ON')
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'"
+        ).fetchone():
+            return {}
+        cols = {row[1] for row in conn.execute('PRAGMA table_info(conversation_summaries)').fetchall()}
+        if 'conversation_id' not in cols or 'workspace_uris' not in cols:
+            return {}
+        parent_expr = 'parent_conversation_id' if 'parent_conversation_id' in cols else "''"
+        rows = conn.execute(
+            f'SELECT conversation_id, workspace_uris, {parent_expr} FROM conversation_summaries'
+        ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    metadata: Dict[str, Dict[str, Any]] = {}
+    for cid, uris_raw, parent_raw in rows:
+        if not isinstance(cid, str) or not cid.strip():
+            continue
+        uris: List[Any] = []
+        if isinstance(uris_raw, str) and uris_raw.strip():
+            try:
+                parsed = json.loads(uris_raw)
+                if isinstance(parsed, list):
+                    uris = parsed
+            except (ValueError, RecursionError):
+                uris = []
+        ws_roots: List[str] = []
+        for uri in uris:
+            if not isinstance(uri, str) or not uri.lower().startswith('file://'):
+                continue
+            path_part = unquote(urlsplit(uri).path)
+            if re.match(r'^/[A-Za-z]:', path_part):
+                path_part = path_part[1:]
+            cleaned = re.sub(r'/+', '/', path_part.replace('\\', '/')).rstrip('/')
+            if cleaned:
+                ws_roots.append(cleaned)
+        parent = parent_raw.strip().lower() if isinstance(parent_raw, str) and parent_raw.strip() else None
+        metadata[cid.strip().lower()] = {'ws_roots': ws_roots, 'parent': parent}
+    return metadata
+
+
+def _unquote_tool_arg(value: Any) -> Any:
+    if isinstance(value, str) and len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return value
+
+
+def _infer_project_workspace(entries: List[Tuple[int, Dict[str, Any]]], ws_roots: List[str]) -> Optional[str]:
+    norm_roots = [r.lower() for r in ws_roots if r]
+    if not norm_roots:
+        return None
+    scores: Counter[str] = Counter()
+    for _, obj in entries:
+        tool_calls = obj.get('tool_calls')
+        if not isinstance(tool_calls, list):
+            continue
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                continue
+            weight = 3 if str(call.get('name') or '') in _WRITE_TOOL_NAMES else 1
+            args = call.get('args')
+            if args is None:
+                args = call.get('arguments')
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            if not isinstance(args, dict):
+                continue
+            candidates: List[str] = []
+            for k, v in args.items():
+                v = _unquote_tool_arg(v)
+                if not isinstance(v, str):
+                    continue
+                if k in _TOOL_PATH_KEYS:
+                    candidates.append(v)
+                elif k == 'CommandLine':
+                    candidates.extend(_WIN_PATH_RE.findall(v))
+            for raw in candidates:
+                norm = re.sub(r'/+', '/', raw.strip().strip('"\'').replace('\\', '/'))
+                nl = norm.lower()
+                for rl in norm_roots:
+                    if not nl.startswith(rl + '/'):
+                        continue
+                    rel = norm[len(rl) + 1:].strip('/')
+                    parts = [p for p in rel.split('/') if p and p not in ('.', '..')]
+                    if not parts:
+                        continue
+                    first = parts[0]
+                    if first.startswith('.') or any(ch in _INVALID_SEG_CHARS for ch in first):
+                        continue
+                    project: Optional[str] = None
+                    if _DATE_DIR_RE.match(first):
+                        if len(parts) >= 2:
+                            second = parts[1]
+                            if not second.startswith('.') and not any(ch in _INVALID_SEG_CHARS for ch in second):
+                                project = f'{first}/{second}'
+                    elif len(parts) >= 2 or '.' not in first:
+                        project = first
+                    if project:
+                        scores[project] += weight
+    return scores.most_common(1)[0][0] if scores else None
+
+
 def _has_invoke_subagent(obj: Dict[str, Any]) -> bool:
     tool_calls = obj.get('tool_calls')
     if not isinstance(tool_calls, list):
@@ -189,6 +333,8 @@ def parse_transcript(
     path: Path,
     conversation_id: str,
     timezone: Optional[dt.tzinfo] = None,
+    *,
+    conv_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], int, Dict[str, str]]:
     """Parse an Antigravity transcript.jsonl into normalized request records."""
     tz = timezone or dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
@@ -235,6 +381,16 @@ def parse_transcript(
                 if next_obj.get('type') == 'GENERIC':
                     for child_id in _extract_child_conversation_ids(next_obj, conversation_id):
                         parent_links.setdefault(child_id, conversation_id)
+
+    ws_roots: List[str] = []
+    if isinstance(conv_meta, dict):
+        if explicit_parent is None and isinstance(conv_meta.get('parent'), str) and conv_meta['parent'].strip():
+            explicit_parent = conv_meta['parent'].strip()
+        raw_roots = conv_meta.get('ws_roots')
+        if isinstance(raw_roots, list):
+            ws_roots = [r for r in raw_roots if isinstance(r, str) and r]
+    if conv_workspace is None and ws_roots:
+        conv_workspace = _infer_project_workspace(entries, ws_roots) or _workspace_label(ws_roots[0])
 
     thread_id = f'antigravity:{conversation_id}'
     thread_key = hashlib.sha256(thread_id.encode('utf-8')).hexdigest()

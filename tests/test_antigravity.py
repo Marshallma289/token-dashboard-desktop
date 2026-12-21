@@ -378,10 +378,98 @@ class AntigravitySkillsTests(unittest.TestCase):
 
 
 class AntigravityFrontendTests(unittest.TestCase):
+    def test_project_workspace_inference_and_subagent_inheritance(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ag_root = Path(tmp).resolve()
+            brain = ag_root / "brain"
+            codex_empty = ag_root / "codex_empty"
+            codex_empty.mkdir()
+            db_path = ag_root / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries "
+                    "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT)"
+                )
+                c_dated = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+                c_child = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+                c_plain = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+                c_glob = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+                ws_uri = json.dumps(["file:///f%3A/gemini"])
+                conn.executemany(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                    [
+                        (c_dated, ws_uri, ""),
+                        (c_child, ws_uri, c_dated),
+                        (c_plain, ws_uri, ""),
+                        (c_glob, ws_uri, ""),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            _write_transcript(brain, c_dated, [
+                {
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T10:00:00Z", "model": "gemini-4-neon-high",
+                    "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20,
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": json.dumps(r"F:\gemini\other_proj\README.md")}},
+                        {"name": "write_file", "args": {"Path": json.dumps(r"F:\gemini\2026-12-16\my-demo\app.py")}},
+                    ],
+                }
+            ])
+            _write_transcript(brain, c_child, [
+                {
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T10:01:00Z", "model": "gemini-4-hydrogen-medium",
+                    "input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 10,
+                }
+            ])
+            _write_transcript(brain, c_plain, [
+                {
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T10:02:00Z", "model": "gemini-4-neon-high",
+                    "input_tokens": 60, "cache_read_tokens": 0, "output_tokens": 15,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": json.dumps(r"python F:\gemini\tju_opus_film\build.py")}},
+                    ],
+                }
+            ])
+            _write_transcript(brain, c_glob, [
+                {
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T10:03:00Z", "model": "gemini-4-neon-high",
+                    "input_tokens": 40, "cache_read_tokens": 0, "output_tokens": 10,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": json.dumps(r"dir F:\gemini\*GWHD*\file.txt")}},
+                    ],
+                }
+            ])
+
+            dash = DashboardDB(ag_root / "usage.sqlite3", roots=[codex_empty],
+                               timezone_name="UTC", antigravity_root=brain)
+            try:
+                dash.scan()
+                rows = dash.dashboard(0, source_kind="antigravity")["workspace_distribution"]
+                by_name = {r["workspace"]: r["request_count"] for r in rows}
+                self.assertEqual(by_name.get("2026-12-16/my-demo"), 2)  # parent + inherited child
+                self.assertEqual(by_name.get("tju_opus_film"), 1)
+                self.assertEqual(by_name.get("gemini"), 1)  # glob rejected -> fallback to root basename
+                self.assertNotIn("*GWHD*", by_name)
+            finally:
+                dash.close()
+
     def test_frontend_supports_antigravity_filter_and_skills_agent(self):
         repo_root = Path(__file__).resolve().parents[1]
         index_html = (repo_root / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('<option value="antigravity">Antigravity</option>', index_html)
+        self.assertIn('id="sourceKindSwitcher"', index_html)
+        for kind in ("all", "codex", "hermes", "antigravity"):
+            self.assertIn(f'data-source-kind="{kind}"', index_html)
         skills_js = (repo_root / "web" / "skills.js").read_text(encoding="utf-8")
         self.assertIn("antigravity: 'Antigravity'", skills_js)
 

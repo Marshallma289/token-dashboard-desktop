@@ -398,6 +398,16 @@ class _NoRedirect(HTTPRedirectHandler):
 # Branch heads are always resolved afresh. Never cache unpacked skill trees.
 _archives = {}
 _archive_lock = threading.Lock()
+_etag_cache = {}
+_etag_lock = threading.Lock()
+_MAX_ETAG_ENTRIES = 256
+
+
+def _clear_caches():
+    with _archive_lock:
+        _expire_archives(float("inf"))
+    with _etag_lock:
+        _etag_cache.clear()
 
 
 def _expire_archives(now, incoming=0):
@@ -439,24 +449,53 @@ def _fetch(url, limit, output=None):
 
 
 def _fetch_network(url, limit, output=None):
+    import skills_github
+
     hosts = next((group for group in _GROUPS if urlsplit(url).netloc.lower() in group), frozenset())
     archive = urlsplit(url).netloc.lower() == "codeload.github.com"
     deadline = time.monotonic() + (150 if archive else 25)
     # Use OS/environment routing, including fake-IP DNS, but authenticate the fixed origin with TLS.
     opener = build_opener(ProxyHandler(), HTTPSHandler(context=ssl.create_default_context()), _NoRedirect())
+    retried_anon = False
     try:
-        for _ in range(4):
+        for _ in range(5):
             _network_url(url, hosts)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _fail("network", "Request timed out.")
-            request = Request(url, headers={"User-Agent": "SkillLibrary/1.0", "Accept-Encoding": "identity"})
+            parsed = urlsplit(url)
+            is_github_api = parsed.hostname == "api.github.com"
+            headers = {"User-Agent": "SkillLibrary/1.0", "Accept-Encoding": "identity"}
+            token = None
+            cached_etag = None
+            cached_body = None
+            if is_github_api:
+                if not retried_anon:
+                    token = skills_github.get_api_token()
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                        headers["Accept"] = "application/vnd.github+json"
+                if output is None:
+                    with _etag_lock:
+                        cached = _etag_cache.get(url)
+                        if cached is not None:
+                            cached_etag, cached_body, _ = cached
+                            headers["If-None-Match"] = cached_etag
+            request = Request(url, headers=headers)
             try:
                 response = opener.open(request, timeout=min(20 if archive else 8, remaining))
             except HTTPError as exc:
                 response = exc
             with response:
                 status = response.getcode()
+                if is_github_api:
+                    skills_github.record_rate_limit(response.headers)
+                if status == 304 and is_github_api and cached_body is not None:
+                    return cached_body
+                if status == 401 and is_github_api and token is not None and not retried_anon:
+                    skills_github.invalidate_token(token)
+                    retried_anon = True
+                    continue
                 location = response.headers.get("Location")
                 if status in (301, 302, 303, 307, 308) and location:
                     if any(ord(c) < 33 or c == "\\" for c in location):
@@ -489,7 +528,17 @@ def _fetch_network(url, limit, output=None):
                         output.write(chunk)
                 if length and count != int(length):
                     _fail("network", "Provider response was incomplete.")
-                return bytes(data) if output is None else None
+                if output is None:
+                    result_bytes = bytes(data)
+                    if is_github_api and len(result_bytes) <= MiB:
+                        etag = response.headers.get("ETag")
+                        if isinstance(etag, str) and etag.strip():
+                            with _etag_lock:
+                                if len(_etag_cache) >= _MAX_ETAG_ENTRIES and url not in _etag_cache:
+                                    del _etag_cache[next(iter(_etag_cache))]
+                                _etag_cache[url] = (etag.strip(), result_bytes, time.monotonic())
+                    return result_bytes
+                return None
     except (OSError, http.client.HTTPException) as exc:
         raise SourceError("network", "Could not read the remote provider.") from exc
     _fail("network_target", "Too many redirects.")
@@ -895,7 +944,19 @@ def _check_updates(lib, payload, work):
 
 
 def _check_group(lib, rows, ids, work):
-    updates, cache = [], {}
+    updates, cache, head_cache = [], {}, {}
+
+    def resolve_head(source):
+        hkey = (source.get("url"), source.get("ref"))
+        if hkey not in head_cache:
+            try:
+                head_cache[hkey] = _github_head(source)
+            except (SourceError, OSError) as exc:
+                head_cache[hkey] = exc
+        result = head_cache[hkey]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def checkout(source, directory):
         kind = source["kind"]
@@ -907,12 +968,16 @@ def _check_group(lib, rows, ids, work):
                 _fail("limit", "Check at most four distinct archives or GitHub refs per request.")
             try:
                 grouped = source
+                revision = None
                 if kind == "github":
                     folders = tuple(src.get("subdir", "") for sid in ids
                                     if isinstance(src := rows.get(sid, {}).get("source"), dict)
                                     and (src.get("kind"), src.get("url"), src.get("ref")) == key)
                     grouped = dict(source, _folders=folders)
-                cache[key] = _checkout(grouped, directory)
+                    hkey = (source.get("url"), source.get("ref"))
+                    if hkey in head_cache and not isinstance(head_cache[hkey], Exception):
+                        revision = head_cache[hkey]
+                cache[key] = _checkout(grouped, directory, revision=revision)
             except (SourceError, OSError) as exc:
                 cache[key] = exc
         result = cache[key]
@@ -925,6 +990,28 @@ def _check_group(lib, rows, ids, work):
             directory = work / str(index)
             directory.mkdir()
             row = rows.get(sid) or _record(lib, sid)
+            source = _stored(row)
+            if (
+                source.get("kind") == "github"
+                and isinstance(source.get("revision"), str)
+                and _SHA.fullmatch(source["revision"])
+                and isinstance(source.get("content_digest"), str)
+            ):
+                head_rev = resolve_head(source)
+                if head_rev == source["revision"].lower():
+                    current = _local_path(str(lib.skill_path(sid)))
+                    old_text = {}
+                    old = _manifest(current, normalized=old_text)
+                    local_modified = bool(row.get("modified")) or (
+                        _digest(old) != source["digest"] and _digest(old_text) != source["content_digest"]
+                    )
+                    updates.append({
+                        "id": sid,
+                        "status": "unchanged",
+                        "local_modified": local_modified,
+                        "revision": head_rev,
+                    })
+                    continue
             source, incoming, old, old_text, new_text, _, _ = _comparison(lib, sid, row, directory, checkout=checkout)
             local_modified = _locally_modified(row, source, old, old_text, new_text)
             available = (old_text != new_text and incoming["digest"] != source["digest"]

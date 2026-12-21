@@ -46,6 +46,7 @@ APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = local_data_dir() / "usage.sqlite3"
 DEFAULT_PROVIDER_CONFIG = APP_DIR / "providers.json"
 PARSER_SCHEMA_VERSION = 8
+ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 1
 DEFAULT_SCAN_INTERVAL_SECONDS = 60.0
 APP_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
 VALID_SOURCE_KINDS = ("codex", "hermes", "antigravity")
@@ -3440,7 +3441,7 @@ class DashboardDB:
         path_status = result.source_paths["antigravity"] = []
         if self.antigravity_root is None:
             return
-        from antigravity_source import discover_transcripts, parse_transcript
+        from antigravity_source import discover_transcripts, load_conversation_metadata, parse_transcript
 
         root = self.antigravity_root
         item: Dict[str, Any] = {"path": str(root), "role": "brain"}
@@ -3478,6 +3479,7 @@ class DashboardDB:
 
         staged_files = []
         all_parent_links: Dict[str, str] = {}
+        conv_metadata = load_conversation_metadata(root)
         total_records_seen = 0
         for conv_id, tpath in transcripts:
             result.files_seen += 1
@@ -3492,12 +3494,14 @@ class DashboardDB:
                     and prev["mtime_ns"] == st.st_mtime_ns
                     and prev["size"] == st.st_size
                     and prev["timezone"] == self.timezone_name
-                    and prev["parser_version"] == PARSER_SCHEMA_VERSION):
+                    and prev["parser_version"] == ANTIGRAVITY_PARSER_VERSION):
                 result.files_unchanged += 1
                 total_records_seen += int(prev["record_count"] or 0)
                 continue
             try:
-                rows, p_err, links = parse_transcript(tpath, conv_id, self.timezone)
+                rows, p_err, links = parse_transcript(
+                    tpath, conv_id, self.timezone, conv_meta=conv_metadata.get(conv_id.lower())
+                )
             except OSError:
                 result.antigravity_source_errors += 1
                 continue
@@ -3508,18 +3512,38 @@ class DashboardDB:
             total_records_seen += len(rows)
             staged_files.append((path_str, st, conv_id, rows, p_err))
 
-        if all_parent_links:
+        if all_parent_links or conv_metadata:
+            conv_workspaces: Dict[str, str] = {}
+            generic_workspaces = {"Antigravity"}
+            for cid_key, meta in conv_metadata.items():
+                for ws_root in meta.get("ws_roots") or ():
+                    base = ws_root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                    if base:
+                        generic_workspaces.add(base)
+            for _, _, cid, rows, _ in staged_files:
+                if rows:
+                    ws = rows[0].get("workspace")
+                    if isinstance(ws, str) and ws and ws not in generic_workspaces:
+                        conv_workspaces[cid.lower()] = ws
             for _, _, _, rows, _ in staged_files:
                 for row in rows:
-                    if row["parent_thread_key"] is None:
-                        parent_conv = all_parent_links.get(str(row["conversation_id"]).lower())
-                        if parent_conv and parent_conv.lower() != str(row["conversation_id"]).lower():
-                            parent_tid = f"antigravity:{parent_conv}"
-                            parent_tkey = hashlib.sha256(parent_tid.encode("utf-8")).hexdigest()
-                            row["parent_thread_id"] = parent_tid
-                            row["parent_thread_key"] = parent_tkey
-                            row["agent_role"] = "subagent"
-                            row["task_id"] = parent_tkey
+                    cid_low = str(row["conversation_id"]).lower()
+                    parent_conv = all_parent_links.get(cid_low)
+                    if row["parent_thread_key"] is None and parent_conv and parent_conv.lower() != cid_low:
+                        parent_tid = f"antigravity:{parent_conv}"
+                        parent_tkey = hashlib.sha256(parent_tid.encode("utf-8")).hexdigest()
+                        row["parent_thread_id"] = parent_tid
+                        row["parent_thread_key"] = parent_tkey
+                        row["agent_role"] = "subagent"
+                        row["task_id"] = parent_tkey
+                    if row.get("workspace") in generic_workspaces:
+                        inferred_parent = (
+                            parent_conv.lower()
+                            if parent_conv
+                            else (conv_metadata.get(cid_low, {}).get("parent") or "")
+                        )
+                        if inferred_parent and inferred_parent in conv_workspaces:
+                            row["workspace"] = conv_workspaces[inferred_parent]
 
         if staged_files:
             with self._lock:
@@ -3555,7 +3579,7 @@ class DashboardDB:
                                timezone=excluded.timezone, parser_version=excluded.parser_version""",
                             (
                                 path_str, st.st_mtime_ns, st.st_size, _now_iso(), len(file_staged),
-                                self.timezone_name, PARSER_SCHEMA_VERSION if not p_err else 0,
+                                self.timezone_name, ANTIGRAVITY_PARSER_VERSION if not p_err else 0,
                             ),
                         )
                         file_id = self._connection.execute(
@@ -6327,6 +6351,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             super().serve_forever(poll_interval)
         finally:
             upstream.stop()
+            current_upstream = self.skills_service._upstream
+            if current_upstream is not None and current_upstream is not upstream:
+                current_upstream.stop()
 
 
 def create_server(service: DashboardService, host: str = "127.0.0.1", port: int = 8765,

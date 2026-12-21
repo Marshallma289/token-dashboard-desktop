@@ -1425,12 +1425,31 @@
     $('#updateActionButton').addEventListener('click', () => requestUpdate(updater.status.state === 'available' ? 'start_update' : 'check_for_update'));
     $('#updateCloseIcon').addEventListener('click', () => $('#updateDialog').close());
     $('#updateCloseButton').addEventListener('click', () => $('#updateDialog').close());
+    const syncSourceKindUI = kind => {
+      const value = String(kind || 'all');
+      const select = $('#sourceKindFilter');
+      if (select) select.value = value;
+      $$('#sourceKindSwitcher button').forEach(button => {
+        const active = button.dataset.sourceKind === value;
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    };
+    const setSourceKind = kind => {
+      const value = String(kind || 'all');
+      state.sourceKind = value;
+      syncSourceKindUI(value);
+      state.provider = state.workspace = state.model = 'all';
+      state.tablePage = 1;
+      fetchDashboard();
+    };
     $$('#rangeControls button').forEach(button => button.addEventListener('click', () => setRange(button.dataset.range)));
-    $('#sourceKindFilter').addEventListener('change', event => { state.sourceKind = event.target.value; state.provider = state.workspace = state.model = 'all'; state.tablePage = 1; fetchDashboard(); });
+    $$('#sourceKindSwitcher button').forEach(button => button.addEventListener('click', () => setSourceKind(button.dataset.sourceKind)));
+    $('#sourceKindFilter').addEventListener('change', event => setSourceKind(event.target.value));
     $('#providerFilter').addEventListener('change', event => { state.provider = event.target.value; state.tablePage = 1; fetchDashboard(); });
     $('#workspaceFilter').addEventListener('change', event => { state.workspace = event.target.value; state.tablePage = 1; fetchDashboard(); });
     $('#modelFilter').addEventListener('change', event => { state.model = event.target.value; state.tablePage = 1; fetchDashboard(); });
-    $('#resetFilters').addEventListener('click', () => { state.sourceKind = state.provider = state.workspace = state.model = 'all'; $('#sourceKindFilter').value = 'all'; setRange('30'); });
+    $('#resetFilters').addEventListener('click', () => { state.sourceKind = state.provider = state.workspace = state.model = 'all'; syncSourceKindUI('all'); setRange('30'); });
     $('#refreshButton').addEventListener('click', refreshNow);
     $('#exportButton').addEventListener('click', exportCsv);
     $('#retryButton').addEventListener('click', () => fetchDashboard({ refreshQueries: true }));
@@ -1472,7 +1491,7 @@
     });
     window.addEventListener('codex-dashboard:set-filters', event => {
       const detail = event.detail || {};
-      if (detail.sourceKind !== undefined) { state.sourceKind = String(detail.sourceKind || 'all'); $('#sourceKindFilter').value = state.sourceKind; }
+      if (detail.sourceKind !== undefined) { state.sourceKind = String(detail.sourceKind || 'all'); syncSourceKindUI(state.sourceKind); }
       if (detail.provider !== undefined) state.provider = String(detail.provider || 'all');
       if (detail.workspace !== undefined) state.workspace = String(detail.workspace || 'all');
       if (detail.model !== undefined) state.model = String(detail.model || 'all');

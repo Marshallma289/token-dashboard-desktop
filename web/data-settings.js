@@ -4,15 +4,20 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const nf = new Intl.NumberFormat('zh-CN');
   const bridgeMethods = ['get_data_settings', 'preview_data_cleanup', 'clean_history', 'choose_data_directory', 'set_data_directory'];
+  const skillsStorageMethods = ['choose_skills_storage_directory', 'set_skills_storage_directory'];
   const dialog = $('#dataSettingsDialog');
   const openButton = $('#dataSettingsButton');
   const directoryInput = $('#dataDirectoryInput');
+  const skillsSection = $('#skillsLocationSection');
+  const skillsDirectoryInput = $('#skillsDirectoryInput');
+  const skillsRemoveOldCheckbox = $('#skillsRemoveOldCheckbox');
   const daysInput = $('#cleanupDaysInput');
   const status = $('#dataSettingsStatus');
 
   const state = {
     busy: false,
     settings: null,
+    skills: null,
     preview: null,
     returnFocus: null,
     cleanupDaysTouched: false
@@ -21,6 +26,10 @@
   function bridge() {
     const api = window.pywebview && window.pywebview.api;
     return api && bridgeMethods.every(name => typeof api[name] === 'function') ? api : null;
+  }
+
+  function hasSkillsStorage(api = bridge()) {
+    return Boolean(api && skillsStorageMethods.every(name => typeof api[name] === 'function'));
   }
 
   function messageOf(error, fallback) {
@@ -71,6 +80,29 @@
   function currentDirectory() {
     const value = state.settings && state.settings.directory;
     return typeof value === 'string' && value.trim() ? value : '';
+  }
+
+  function currentSkillsDirectory() {
+    const value = state.skills && state.skills.directory;
+    return typeof value === 'string' && value.trim() ? value : '';
+  }
+
+  function applySkillsSettings(skills) {
+    if (!skillsSection || !skills || typeof skills !== 'object') return;
+    state.skills = { ...(state.skills || {}), ...skills };
+    const directory = typeof skills.directory === 'string' ? skills.directory.trim() : '';
+    if (directory) {
+      $('#skillsCurrentDirectory').textContent = directory;
+      skillsDirectoryInput.value = directory;
+    }
+    const libPath = typeof skills.library_path === 'string' && skills.library_path.trim() ? skills.library_path : '—';
+    $('#skillsLibraryPath').textContent = libPath;
+    $('#skillsStorageSize').textContent = bytesLabel(skills.storage_bytes);
+    const sharedCount = Number(skills.shared_skill_count);
+    $('#skillsSharedCount').textContent = Number.isFinite(sharedCount) && sharedCount >= 0 ? `${nf.format(sharedCount)} 个` : '—';
+    const linkedCount = Number(skills.linked_deployments);
+    $('#skillsLinkedCount').textContent = Number.isFinite(linkedCount) && linkedCount >= 0 ? `${nf.format(linkedCount)} 处` : '—';
+    if (hasSkillsStorage()) skillsSection.hidden = false;
   }
 
   function applySettings(settings, { adoptCleanupDays = false } = {}) {
@@ -125,6 +157,7 @@
         return;
       }
       applySettings(result.settings, { adoptCleanupDays: !state.cleanupDaysTouched });
+      if (result.skills && typeof result.skills === 'object') applySkillsSettings(result.skills);
       setStatus('');
     } catch (error) {
       setStatus(`无法读取数据设置；当前保存位置未更改。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
@@ -133,13 +166,18 @@
     }
   }
 
-  async function openDialog() {
+  async function openDialog({ focusSkills = false } = {}) {
     if (!bridge() || dialog.open || state.busy) return;
     state.returnFocus = document.activeElement;
     clearPreview();
     setStatus('');
+    if (skillsSection) skillsSection.hidden = !hasSkillsStorage();
     dialog.showModal();
     await readSettings();
+    if (focusSkills && skillsSection && !skillsSection.hidden && skillsDirectoryInput) {
+      skillsDirectoryInput.scrollIntoView({ block: 'center' });
+      skillsDirectoryInput.focus();
+    }
   }
 
   async function chooseDirectory() {
@@ -209,6 +247,82 @@
     } catch (error) {
       if (oldDirectory) directoryInput.value = oldDirectory;
       setStatus(`迁移失败；当前保存位置未更改。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function chooseSkillsDirectory() {
+    const api = bridge();
+    if (!hasSkillsStorage(api) || state.busy) return;
+    const previousInput = skillsDirectoryInput.value;
+    setBusy(true);
+    setStatus('正在打开文件夹选择器…');
+    try {
+      const result = await api.choose_skills_storage_directory();
+      if (result && result.cancelled) {
+        skillsDirectoryInput.value = previousInput;
+        setStatus('已取消选择，当前技能库保存位置未更改。');
+      } else if (!result || !result.ok) {
+        skillsDirectoryInput.value = previousInput;
+        setStatus(result && result.error ? String(result.error) : '无法选择文件夹；当前技能库保存位置未更改。', true);
+      } else if (typeof result.path !== 'string' || !result.path.trim()) {
+        skillsDirectoryInput.value = previousInput;
+        setStatus('未收到有效文件夹路径；当前技能库保存位置未更改。', true);
+      } else {
+        skillsDirectoryInput.value = result.path;
+        skillsDirectoryInput.setAttribute('aria-invalid', 'false');
+        setStatus('已选择新目录；点击“保存并迁移”后才会迁移技能库。');
+      }
+    } catch (error) {
+      skillsDirectoryInput.value = previousInput;
+      setStatus(`无法选择文件夹；当前技能库保存位置未更改。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveSkillsDirectory() {
+    const api = bridge();
+    if (!hasSkillsStorage(api) || state.busy) return;
+    const directory = skillsDirectoryInput.value.trim();
+    if (!directory || !isAbsolutePath(directory)) {
+      skillsDirectoryInput.setAttribute('aria-invalid', 'true');
+      setStatus('请输入完整的技能库目录路径，或点击“选择文件夹”。', true);
+      skillsDirectoryInput.focus();
+      return;
+    }
+    skillsDirectoryInput.setAttribute('aria-invalid', 'false');
+    if (directory === currentSkillsDirectory()) {
+      setStatus('技能库保存位置没有变化。');
+      return;
+    }
+    const oldDirectory = currentSkillsDirectory();
+    const removeOld = Boolean(skillsRemoveOldCheckbox && skillsRemoveOldCheckbox.checked);
+    setBusy(true);
+    setStatus('正在迁移技能库并更新目录联接，请稍候…');
+    try {
+      const result = await api.set_skills_storage_directory(directory, removeOld);
+      if (!result || !result.ok) {
+        if (oldDirectory) skillsDirectoryInput.value = oldDirectory;
+        setStatus(result && result.error ? String(result.error) : '技能库迁移失败；当前保存位置未更改。', true);
+        return;
+      }
+      if (result.settings && typeof result.settings === 'object') applySkillsSettings(result.settings);
+      const savedDirectory = currentSkillsDirectory() || directory;
+      const lines = [`技能库已迁移到：${savedDirectory}`];
+      const relinked = Number(result.relinked);
+      if (Number.isFinite(relinked) && relinked > 0) lines.push(`已自动更新 ${nf.format(relinked)} 处目录联接。`);
+      const skipped = Array.isArray(result.skipped_links) ? result.skipped_links.length : 0;
+      if (skipped > 0) lines.push(`有 ${nf.format(skipped)} 处未验证的联接未改动，请手动核对。`);
+      if (result.cleanup_warning) lines.push(String(result.cleanup_warning));
+      else if (result.old_removed) lines.push('已清理旧位置的技能库文件。');
+      else if (!removeOld) lines.push('已保留旧位置的技能库文件。');
+      setStatus(lines.join('\n'));
+      document.dispatchEvent(new CustomEvent('skills-storage:changed', { detail: { directory: savedDirectory } }));
+    } catch (error) {
+      if (oldDirectory) skillsDirectoryInput.value = oldDirectory;
+      setStatus(`技能库迁移失败；当前保存位置未更改。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
     } finally {
       setBusy(false);
     }
@@ -295,11 +409,13 @@
   }
 
   function bindEvents() {
-    openButton.addEventListener('click', openDialog);
+    openButton.addEventListener('click', () => openDialog());
     $('#dataSettingsCloseIcon').addEventListener('click', () => dialog.close());
     $('#dataSettingsCloseButton').addEventListener('click', () => dialog.close());
     $('#chooseDataDirectoryButton').addEventListener('click', chooseDirectory);
     $('#saveDataDirectoryButton').addEventListener('click', saveDirectory);
+    if ($('#chooseSkillsDirectoryButton')) $('#chooseSkillsDirectoryButton').addEventListener('click', chooseSkillsDirectory);
+    if ($('#saveSkillsDirectoryButton')) $('#saveSkillsDirectoryButton').addEventListener('click', saveSkillsDirectory);
     $('#previewCleanupButton').addEventListener('click', previewCleanup);
     $('#confirmCleanupButton').addEventListener('click', confirmCleanup);
     $('#cancelCleanupButton').addEventListener('click', () => {
@@ -310,6 +426,15 @@
     directoryInput.addEventListener('input', () => {
       directoryInput.setAttribute('aria-invalid', 'false');
       setStatus('');
+    });
+    if (skillsDirectoryInput) {
+      skillsDirectoryInput.addEventListener('input', () => {
+        skillsDirectoryInput.setAttribute('aria-invalid', 'false');
+        setStatus('');
+      });
+    }
+    document.addEventListener('data-settings:open-skills-location', () => {
+      void openDialog({ focusSkills: true });
     });
     daysInput.addEventListener('input', () => {
       state.cleanupDaysTouched = true;
@@ -327,7 +452,10 @@
 
   function initialize() {
     const api = bridge();
-    if (api) openButton.hidden = false;
+    if (api) {
+      openButton.hidden = false;
+      if (skillsSection) skillsSection.hidden = !hasSkillsStorage(api);
+    }
   }
 
   bindEvents();

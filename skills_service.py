@@ -8,17 +8,26 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
 import threading
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from weakref import WeakValueDictionary
 
 
 _locks = WeakValueDictionary()
 _locks_guard = threading.Lock()
 AGENTS = ("codex", "hermes", "antigravity", "shared")
+_MANAGED_STORAGE_ENTRIES = (
+    "skills-library",
+    "skills-backup",
+    "skills-autosync",
+    "skill_data",
+    "skill-translations.sqlite3",
+)
 MAX_BODY = 1024 * 1024
 ACTIVITY_LIMIT = 500
 _ACTIVITY_BYTES = 128 * 1024
@@ -26,19 +35,23 @@ _SOURCE_OPS = frozenset({"local_preview", "archive_preview", "github_preview", "
                          "check_updates", "update_preview", "apply_update", "export"})
 _BACKUP_OPS = frozenset({"backup_create", "backup_list", "backup_restore", "sync_status", "sync_connect",
                          "sync_push", "sync_pull", "sync_resolve"})
-_GITHUB_OPS = frozenset({"github_status", "github_connect"})
+_GITHUB_OPS = frozenset({
+    "github_status", "github_connect",
+    "github_auth_status", "github_auth_start", "github_auth_poll", "github_auth_logout",
+})
 _AUTOSYNC_OPS = frozenset({"autosync_status", "autosync_set", "autosync_resume"})
 _AUTOMATION_OPS = frozenset({"skill_automation", "github_source", "github_link", "github_discover",
                              "github_link_discovered", "translate_descriptions"})
 _CORE_OPS = frozenset({"detail", "history", "root", "install", "disable", "delete", "tags", "rollback",
                        "update", "preset_save", "preset_apply", "preset_delete"})
 _READ_OPS = frozenset({"state", "detail", "history", "backup_list", "sync_status", "activity", "activity_export",
-                       "autosync_status", "github_source", "github_discover", "skill_automation"})
+                       "autosync_status", "github_source", "github_discover", "skill_automation", "github_auth_status"})
 _SHARED_OPS = {"distribute", "migration_preview", "migration_apply"}
 OPS = _SHARED_OPS | (_CORE_OPS | _SOURCE_OPS | _BACKUP_OPS | _GITHUB_OPS | _AUTOSYNC_OPS |
        _AUTOMATION_OPS | _READ_OPS | {"install_manager"})
 _AUDITED_OPS = OPS - _READ_OPS - {"migration_preview", "local_preview", "archive_preview", "github_preview", "market",
-                                  "check_updates", "update_preview", "github_status", "translate_descriptions"}
+                                  "check_updates", "update_preview", "github_status", "github_auth_start",
+                                  "github_auth_poll", "translate_descriptions"}
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 _REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -106,6 +119,13 @@ _PUBLIC_ERRORS = {
     "github_invalid_repo": "Enter a GitHub repository as OWNER/REPO.",
     "github_account_changed": "Refresh the active GitHub CLI account and confirm the operation again.",
     "github_helper_unavailable": "Update the official GitHub CLI or choose SSH.",
+    "github_rate_limited": "GitHub API 配额已用完。请点击右上角「绑定 GitHub」将配额从 60 次/小时提升至 5,000 次/小时，或稍后重试。",
+    "network": "无法连接远端服务或请求超时，请检查网络或代理设置后重试。",
+    "provider_format": "远端服务暂未返回可读取的数据，可切换榜单或改用关键词搜索后重试。",
+    "github_oauth_failed": "GitHub 授权请求失败，请检查网络连接后重试。",
+    "github_oauth_expired": "本次授权验证码已过期，请重新发起绑定。",
+    "github_oauth_denied": "已取消 GitHub 授权。",
+    "github_oauth_unavailable": "未配置 GitHub OAuth 客户端标识，暂无法发起设备码授权。",
     "autosync_busy": "Wait for automatic sync to finish or restart the desktop app.",
     "autosync_io": "Check the automatic sync settings directory and its permissions.",
     "github_version_mismatch": "The local files differ from this GitHub version. Check the branch and skill folder.",
@@ -318,6 +338,123 @@ def check_dependencies() -> None:
         raise RuntimeError("Invalid skills module interfaces")
 
 
+def _storage_entry_bytes(path: Path) -> int:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+        return 0
+    if stat.S_ISREG(st.st_mode):
+        return st.st_size
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    total = 0
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(est.st_mode) or bool(getattr(est, "st_file_attributes", 0) & 0x400):
+                        continue
+                    if stat.S_ISREG(est.st_mode):
+                        total += est.st_size
+                    elif stat.S_ISDIR(est.st_mode):
+                        pending.append(Path(entry.path))
+        except OSError:
+            continue
+    return total
+
+
+def _remove_storage_entry(path: Path) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        path.unlink()
+        return
+    if stat.S_ISDIR(st.st_mode) and bool(getattr(st, "st_file_attributes", 0) & 0x400):
+        path.rmdir()
+        return
+    if stat.S_ISREG(st.st_mode):
+        try:
+            path.unlink()
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            path.unlink()
+        return
+
+    def _on_exc(func: Any, target: str, exc: BaseException) -> None:
+        if isinstance(exc, PermissionError):
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+            return
+        raise exc
+
+    shutil.rmtree(path, onexc=_on_exc)
+
+
+def _swap_directory_link(deploy_path: Path, new_target: Path) -> None:
+    from skills_core import link_directory
+
+    stage = Path(tempfile.mkdtemp(prefix=".skill-relocate-", dir=deploy_path.parent))
+    staged_old = stage / "old"
+    staged_new = stage / "new"
+    moved_old = False
+    moved_new = False
+    try:
+        link_directory(new_target, staged_new)
+        os.rename(deploy_path, staged_old)
+        moved_old = True
+        os.rename(staged_new, deploy_path)
+        moved_new = True
+        if os.name == "nt":
+            staged_old.rmdir()
+        else:
+            staged_old.unlink()
+    except BaseException:
+        if moved_old and not moved_new:
+            try:
+                os.rename(staged_old, deploy_path)
+            except OSError:
+                pass
+        if staged_new.exists() or staged_new.is_symlink():
+            try:
+                if os.name == "nt" and staged_new.is_dir():
+                    staged_new.rmdir()
+                else:
+                    staged_new.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            stage.rmdir()
+        except OSError:
+            pass
+
+
+def _backup_sqlite(source: Path, destination: Path) -> None:
+    src = sqlite3.connect(str(source), timeout=10.0)
+    try:
+        dst = sqlite3.connect(str(destination), timeout=10.0)
+        try:
+            src.backup(dst)
+            check = dst.execute("PRAGMA quick_check(1)").fetchone()
+            if not check or str(check[0]).casefold() != "ok":
+                raise sqlite3.DatabaseError(f"Database verification failed: {destination}")
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
 class SkillsService:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir.expanduser().resolve()
@@ -329,6 +466,351 @@ class SkillsService:
             self._lock = _locks.get(key)
             if self._lock is None:
                 self._lock = _locks[key] = threading.RLock()
+
+    def storage_settings(self) -> dict[str, Any]:
+        with self._lock:
+            storage_bytes = sum(_storage_entry_bytes(self.data_dir / name) for name in _MANAGED_STORAGE_ENTRIES)
+            shared_skill_count = 0
+            linked_deployments = 0
+            db_path = self.data_dir / "skills-library" / "library.sqlite3"
+            if db_path.is_file():
+                try:
+                    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+                    try:
+                        rows = conn.execute("SELECT agent, data FROM agent_state").fetchall()
+                    finally:
+                        conn.close()
+                    for ws_name, raw_data in rows:
+                        data = json.loads(raw_data)
+                        for rec in (data.get("skills") or {}).values():
+                            if rec.get("deleted"):
+                                continue
+                            if ws_name == "shared":
+                                shared_skill_count += 1
+                                for dep in (rec.get("targets") or {}).values():
+                                    if isinstance(dep, dict) and dep.get("mode") == "link":
+                                        linked_deployments += 1
+                            else:
+                                dep = rec.get("deploy")
+                                if isinstance(dep, dict) and dep.get("mode") == "link":
+                                    linked_deployments += 1
+                except (sqlite3.Error, ValueError, OSError):
+                    pass
+            return {
+                "directory": str(self.data_dir),
+                "library_path": str(self.data_dir / "skills-library"),
+                "storage_bytes": storage_bytes,
+                "shared_skill_count": shared_skill_count,
+                "linked_deployments": linked_deployments,
+                "is_default": os.path.normcase(str(self.data_dir)) == os.path.normcase(
+                    str(local_data_dir().expanduser().resolve())
+                ),
+            }
+
+    def relocate(
+        self,
+        directory: Path | str,
+        *,
+        persist: Callable[[str], Any] | None = None,
+        remove_old: bool = True,
+    ) -> dict[str, Any]:
+        from skills_core import (
+            TARGETS,
+            SkillLibrary,
+            absolute,
+            digest,
+            encode,
+            identity,
+            info,
+            inside,
+            key as path_key,
+            linked,
+            overlap,
+            plain,
+        )
+
+        if not isinstance(directory, (Path, str)) or not str(directory).strip():
+            raise ValueError("保存目录必须是绝对路径")
+        raw_path = Path(directory).expanduser()
+        if not raw_path.is_absolute():
+            raise ValueError("保存目录必须是绝对路径")
+        new_dir = absolute(raw_path)
+        plain(new_dir)
+        home = absolute(Path.home())
+        if new_dir == Path(new_dir.anchor) or inside(home, new_dir):
+            raise ValueError("请选择独立的数据目录，不能使用磁盘根目录或用户目录上级")
+        for var in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)") if os.name == "nt" else ():
+            if os.environ.get(var) and overlap(new_dir, absolute(os.environ[var])):
+                raise ValueError(f"不能使用系统受保护目录：{new_dir}")
+        if os.name != "nt":
+            for system in ("/etc", "/usr", "/proc", "/dev", "/sys", "/bin", "/sbin", "/lib", "/boot", "/System"):
+                if inside(new_dir, Path(system)):
+                    raise ValueError(f"不能使用系统受保护目录：{new_dir}")
+
+        probe = new_dir / f".codex-token-skills-write-test-{os.getpid()}-{threading.get_ident()}.tmp"
+        try:
+            fd = os.open(str(probe), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            probe.unlink()
+        except OSError as error:
+            try:
+                probe.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ValueError("保存目录不可写") from error
+
+        with self._lock:
+            old_dir = self.data_dir
+            if path_key(new_dir) == path_key(old_dir):
+                return {
+                    "ok": True,
+                    "settings": self.storage_settings(),
+                    "previous_directory": str(old_dir),
+                    "relinked": 0,
+                    "skipped_links": [],
+                    "old_removed": False,
+                    "cleanup_warning": "",
+                }
+            if overlap(old_dir, new_dir):
+                raise ValueError("新目录不能与当前技能库目录重叠")
+
+            old_lib_base = old_dir / "skills-library"
+            new_lib_base = new_dir / "skills-library"
+            for ws in AGENTS:
+                if info(old_lib_base / ws / "pending.jsonl") is not None:
+                    raise ValueError(f"存在未完成的技能库事务，请先处理：{ws}")
+
+            forbidden_roots = [
+                *(SkillLibrary._default(a) for a in TARGETS),
+                *(SkillLibrary._default_home_skills(a) for a in TARGETS),
+            ]
+            old_db = old_lib_base / "library.sqlite3"
+            if old_db.is_file():
+                conn = sqlite3.connect(str(old_db), timeout=10.0)
+                try:
+                    for _, raw_data in conn.execute("SELECT agent, data FROM agent_state").fetchall():
+                        data = json.loads(raw_data)
+                        if data.get("root"):
+                            forbidden_roots.append(absolute(data["root"]))
+                        for rec in (data.get("skills") or {}).values():
+                            if isinstance(rec.get("deploy"), dict) and rec["deploy"].get("root"):
+                                forbidden_roots.append(absolute(rec["deploy"]["root"]))
+                            for dep in (rec.get("targets") or {}).values():
+                                if isinstance(dep, dict) and dep.get("root"):
+                                    forbidden_roots.append(absolute(dep["root"]))
+                finally:
+                    conn.close()
+            if any(overlap(new_lib_base, root) for root in forbidden_roots):
+                raise ValueError("新目录不能与任何工具的技能安装目录重叠")
+
+            for name in _MANAGED_STORAGE_ENTRIES:
+                if info(new_dir / name) is not None:
+                    raise ValueError(f"目标文件夹中已存在 {name}，请选择不含旧技能库的目录")
+
+            autosync = self._autosync
+            autosync_was_running = bool(
+                autosync is not None and autosync._worker is not None and autosync._worker.is_alive()
+            )
+            if autosync is not None:
+                if not autosync.stop(wait=10):
+                    raise RuntimeError("自动同步正在运行，请稍后重试")
+
+            upstream = self._upstream
+            upstream_was_running = bool(
+                upstream is not None and upstream._thread is not None and upstream._thread.is_alive()
+            )
+            if upstream is not None:
+                upstream.stop()
+                if upstream._thread is not None and upstream._thread is not threading.current_thread():
+                    upstream._thread.join(timeout=5)
+
+            created_targets: list[Path] = []
+            relinked_ops: list[tuple[Path, str]] = []
+            skipped_links: list[str] = []
+            relinked_count = 0
+
+            translations = self._translations
+            trans_lock = translations._lock if translations is not None else None
+            if trans_lock is not None:
+                trans_lock.acquire()
+            try:
+                try:
+                    # 1. Copy managed entries to new_dir
+                    if old_lib_base.exists():
+                        new_lib_base.mkdir()
+                        created_targets.append(new_lib_base)
+                        for child in sorted(old_lib_base.iterdir(), key=lambda p: p.name):
+                            if child.name == "library.sqlite3" or child.name.startswith("library.sqlite3-"):
+                                continue
+                            dest_child = new_lib_base / child.name
+                            if child.is_dir():
+                                shutil.copytree(child, dest_child, symlinks=False)
+                            elif child.is_file():
+                                shutil.copy2(child, dest_child)
+                        if old_db.is_file():
+                            _backup_sqlite(old_db, new_lib_base / "library.sqlite3")
+
+                    for name in ("skills-backup", "skills-autosync", "skill_data"):
+                        src_entry = old_dir / name
+                        if src_entry.exists():
+                            dst_entry = new_dir / name
+                            shutil.copytree(src_entry, dst_entry, symlinks=False)
+                            created_targets.append(dst_entry)
+
+                    old_trans = old_dir / "skill-translations.sqlite3"
+                    if old_trans.is_file():
+                        dst_trans = new_dir / "skill-translations.sqlite3"
+                        _backup_sqlite(old_trans, dst_trans)
+                        created_targets.append(dst_trans)
+
+                    # 2. Repair identities and re-point verified directory links
+                    new_db = new_lib_base / "library.sqlite3"
+                    if new_db.is_file():
+                        conn = sqlite3.connect(str(new_db), isolation_level=None, timeout=10.0)
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            rows = conn.execute("SELECT agent, data FROM agent_state").fetchall()
+                            for ws_name, raw_data in rows:
+                                data = json.loads(raw_data)
+                                changed = False
+                                old_files = old_lib_base / ws_name / "files"
+                                new_files = new_lib_base / ws_name / "files"
+                                for sid, rec in (data.get("skills") or {}).items():
+                                    if rec.get("deleted"):
+                                        continue
+                                    new_skill_dir = new_files / sid
+                                    old_skill_dir = old_files / sid
+                                    st_new = info(new_skill_dir)
+                                    if st_new is not None and stat.S_ISDIR(st_new.st_mode) and not linked(st_new):
+                                        if digest(new_skill_dir) == rec.get("digest"):
+                                            new_ident = identity(st_new)
+                                            if rec.get("identity") != new_ident:
+                                                rec["identity"] = new_ident
+                                                changed = True
+
+                                    if ws_name == "shared":
+                                        deps = list((rec.get("targets") or {}).values())
+                                    else:
+                                        deps = [rec["deploy"]] if isinstance(rec.get("deploy"), dict) else []
+
+                                    for dep in deps:
+                                        if not isinstance(dep, dict) or dep.get("mode") != "link":
+                                            continue
+                                        deploy_path = Path(dep["root"]) / sid
+                                        st_dep = info(deploy_path)
+                                        try:
+                                            if st_dep is None or not linked(st_dep):
+                                                skipped_links.append(str(deploy_path))
+                                                continue
+                                            actual_target = os.readlink(deploy_path)
+                                            if identity(st_dep) != dep.get("identity") or actual_target != dep.get("target"):
+                                                skipped_links.append(str(deploy_path))
+                                                continue
+                                            norm_actual = actual_target.removeprefix("\\\\?\\") if os.name == "nt" else actual_target
+                                            if path_key(absolute(norm_actual)) != path_key(old_skill_dir):
+                                                skipped_links.append(str(deploy_path))
+                                                continue
+                                        except (OSError, ValueError):
+                                            skipped_links.append(str(deploy_path))
+                                            continue
+
+                                        _swap_directory_link(deploy_path, new_skill_dir)
+                                        relinked_ops.append((deploy_path, actual_target))
+                                        dep["target"] = os.readlink(deploy_path)
+                                        dep["identity"] = identity(deploy_path.lstat())
+                                        changed = True
+                                        relinked_count += 1
+
+                                if changed:
+                                    conn.execute(
+                                        "INSERT OR REPLACE INTO agent_state VALUES (?, ?)",
+                                        (ws_name, encode(data)),
+                                    )
+                            conn.commit()
+                        except BaseException:
+                            try:
+                                conn.rollback()
+                            except sqlite3.Error:
+                                pass
+                            raise
+                        finally:
+                            conn.close()
+
+                    # 3. Persist preference before committing in-memory swap
+                    if persist is not None:
+                        persisted = persist(str(new_dir))
+                        if persisted is False:
+                            raise RuntimeError("未能保存技能库位置设置")
+                except BaseException:
+                    for deploy_path, old_raw_target in reversed(relinked_ops):
+                        try:
+                            restore_target = Path(
+                                old_raw_target.removeprefix("\\\\?\\") if os.name == "nt" else old_raw_target
+                            )
+                            _swap_directory_link(deploy_path, restore_target)
+                        except OSError:
+                            pass
+                    for target in reversed(created_targets):
+                        try:
+                            _remove_storage_entry(target)
+                        except OSError:
+                            pass
+                    if autosync is not None and autosync_was_running:
+                        autosync.start()
+                    if upstream is not None and upstream_was_running:
+                        upstream.start()
+                    raise
+            finally:
+                if trans_lock is not None:
+                    trans_lock.release()
+
+            # 4. Hot-swap in-memory service state
+            self.data_dir = new_dir
+            self._translations = None
+            self._autosync = None
+            self._upstream = None
+            new_key = os.path.normcase(str(self.data_dir))
+            with _locks_guard:
+                existing_lock = _locks.get(new_key)
+                if existing_lock is None:
+                    _locks[new_key] = self._lock
+            if autosync_was_running:
+                self.autosync.start()
+            if upstream_was_running:
+                self.upstream.start()
+
+            # 5. Best-effort cleanup of old managed storage entries
+            old_removed = False
+            cleanup_warning = ""
+            if remove_old:
+                cleanup_errors: list[str] = []
+                removed_any = False
+                for name in _MANAGED_STORAGE_ENTRIES:
+                    if name == "skills-library" and skipped_links:
+                        cleanup_errors.append("存在未验证的旧目录联接，已保留旧 skills-library 目录以免链接失效")
+                        continue
+                    old_entry = old_dir / name
+                    if info(old_entry) is None:
+                        continue
+                    try:
+                        _remove_storage_entry(old_entry)
+                        removed_any = True
+                    except OSError as error:
+                        cleanup_errors.append(f"{name}: {error}")
+                if cleanup_errors:
+                    cleanup_warning = "部分旧位置文件未能自动清理，请手动删除：" + "；".join(cleanup_errors)
+                else:
+                    old_removed = removed_any
+
+            return {
+                "ok": True,
+                "settings": self.storage_settings(),
+                "previous_directory": str(old_dir),
+                "relinked": relinked_count,
+                "skipped_links": skipped_links,
+                "old_removed": old_removed,
+                "cleanup_warning": cleanup_warning,
+            }
 
     @property
     def autosync(self):
@@ -383,7 +865,10 @@ class SkillsService:
         # Source discovery can block on public network requests. The library
         # snapshots its state separately, and confirmation rechecks local bytes
         # and the previous association inside the write transaction.
-        if op == "github_discover" or (agent == "shared" and op in {"check_updates", "update_preview"}):
+        if (
+            op in {"github_discover", "github_auth_status", "github_auth_start", "github_auth_poll"}
+            or (agent == "shared" and op in {"check_updates", "update_preview"})
+        ):
             try:
                 result = self._dispatch(agent, op, payload)
                 if isinstance(result, dict) and result.get("ok") is False:

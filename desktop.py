@@ -149,6 +149,19 @@ def _configured_database() -> Path:
     return path
 
 
+def _configured_skills_data_dir() -> Path:
+    with _PREFERENCES_LOCK:
+        value = _read_preferences().get("skills_data_dir")
+    if value is None:
+        return local_data_dir()
+    if not isinstance(value, str) or not Path(value).expanduser().is_absolute():
+        raise ValueError("技能库保存路径无效，请检查 preferences.json 或其备份")
+    path = Path(value).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"技能库目录暂时不可用，请连接保存数据的磁盘后重试：\n{path}")
+    return path
+
+
 def dashboard_csv(rows: Iterable[Mapping[str, Any]]) -> str:
     """Return an Excel-friendly CSV for the currently filtered model rows."""
     output = io.StringIO(newline="")
@@ -200,9 +213,11 @@ class DesktopRuntime:
         interval: Optional[float] = None,
         hermes_db: Optional[Path] = None,
         antigravity_root: Optional[Path] = None,
+        skills_data_dir: Optional[Path] = None,
     ) -> None:
         data_dir = local_data_dir()
         data_dir.mkdir(parents=True, exist_ok=True)
+        effective_skills_dir = skills_data_dir if skills_data_dir is not None else _configured_skills_data_dir()
         if providers_path is None:
             candidates = [data_dir / "providers.json"]
             if sys.platform != "darwin":
@@ -221,7 +236,7 @@ class DesktopRuntime:
         self._owns_database = database is None
         self._data_dir = data_dir
         self.service = DashboardService(self.database, interval=interval)
-        self.server = create_server(self.service, "127.0.0.1", 0, skills_data_dir=data_dir)
+        self.server = create_server(self.service, "127.0.0.1", 0, skills_data_dir=effective_skills_dir)
         self.thread: Optional[threading.Thread] = None
         self._stopped = threading.Event()
         self._skills_autosync = None
@@ -258,7 +273,10 @@ class DesktopRuntime:
         if self._stopped.is_set():
             return
         self._stopped.set()
-        if self._skills_autosync is not None:
+        autosync = self.server.skills_service._autosync
+        if autosync is not None:
+            autosync.stop()
+        elif self._skills_autosync is not None:
             self._skills_autosync.stop()
         if self.thread and self.thread.is_alive():
             self.server.shutdown()
@@ -350,7 +368,10 @@ class DesktopBridge:
 
     def get_data_settings(self) -> Mapping[str, Any]:
         try:
-            return {"ok": True, "settings": self._data_database().data_settings()}
+            payload: dict[str, Any] = {"ok": True, "settings": self._data_database().data_settings()}
+            if self._runtime is not None:
+                payload["skills"] = self._runtime.server.skills_service.storage_settings()
+            return payload
         except Exception as error:
             return {"ok": False, "error": f"无法读取数据设置：{error}"}
 
@@ -429,6 +450,70 @@ class DesktopBridge:
 
     def choose_skills_archive(self, agent: str) -> Mapping[str, Any]:
         return self._choose_skills_path(agent, archive=True)
+
+    def open_github_device_page(self) -> Mapping[str, Any]:
+        if not self._is_skills_dialog_origin():
+            return {"ok": False, "error": "forbidden_origin"}
+        try:
+            import webbrowser
+
+            webbrowser.open("https://github.com/login/device")
+            return {"ok": True}
+        except Exception:
+            return {"ok": False, "error": "open_browser_failed"}
+
+    def choose_skills_storage_directory(self) -> Mapping[str, Any]:
+        if self._window is None:
+            return {"ok": False, "error": "窗口尚未就绪"}
+        if self._runtime is None:
+            return {"ok": False, "error": "技能服务尚未就绪"}
+        try:
+            import webview
+
+            selected = self._window.create_file_dialog(
+                webview.FileDialog.FOLDER,
+                directory=str(self._runtime.server.skills_service.data_dir),
+                allow_multiple=False,
+            )
+            if not selected:
+                return {"ok": False, "cancelled": True}
+            return {"ok": True, "path": str(selected[0] if isinstance(selected, (list, tuple)) else selected)}
+        except Exception as error:
+            return {"ok": False, "error": f"无法选择文件夹：{error}"}
+
+    def set_skills_storage_directory(self, directory: str, remove_old: bool = True) -> Mapping[str, Any]:
+        if not self._data_lock.acquire(blocking=False):
+            return {"ok": False, "error": "数据管理操作正在进行，请稍后再试"}
+        try:
+            if self._runtime is None:
+                raise RuntimeError("技能服务尚未就绪")
+            if not isinstance(directory, str) or not directory.strip():
+                raise ValueError("请输入技能库保存目录")
+            raw_path = Path(directory.strip()).expanduser()
+            if not raw_path.is_absolute():
+                raise ValueError("请选择文件夹或输入完整的绝对路径")
+            from skills_core import absolute, plain
+
+            path = absolute(raw_path)
+            protected = application_dir()
+            if getattr(sys, "frozen", False) and sys.platform == "darwin":
+                protected = next((item for item in protected.parents if item.suffix == ".app"), protected)
+            if path == protected or protected in path.parents:
+                raise ValueError("请选择应用安装目录以外的位置，以免更新时影响技能库数据")
+            plain(path, missing=True)
+            path.mkdir(parents=True, exist_ok=True)
+            plain(path)
+            result = self._runtime.server.skills_service.relocate(
+                path,
+                persist=lambda new_dir: _write_preferences({"skills_data_dir": str(new_dir)}),
+                remove_old=bool(remove_old),
+            )
+            self._runtime._skills_autosync = self._runtime.server.skills_service._autosync
+            return result
+        except Exception as error:
+            return {"ok": False, "error": f"迁移未完成：{error}"}
+        finally:
+            self._data_lock.release()
 
     def set_data_directory(self, directory: str) -> Mapping[str, Any]:
         if not self._data_lock.acquire(blocking=False):

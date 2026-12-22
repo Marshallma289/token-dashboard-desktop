@@ -192,6 +192,158 @@ class AntigravitySourceTests(unittest.TestCase):
         self.assertEqual(fourth.antigravity_unavailable, 1)
         self.assertEqual(db.dashboard(0, source_kind="antigravity")["summary"]["request_count"], 2)
 
+    def test_compaction_checkpoint_excluded_and_retired_on_upgrade(self):
+        import hashlib
+        import backend as backend_mod
+
+        conv_id = "cccccccc-1111-2222-3333-444444444444"
+        tpath = _write_transcript(self.brain, conv_id, [
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-21T06:40:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1000,
+                "cache_read_tokens": 4000,
+                "output_tokens": 200,
+            },
+            {
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-21T06:40:44Z",
+                "content": "<USER_REQUEST>\n/compact \n</USER_REQUEST>",
+            },
+            {
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-21T06:41:01Z",
+                "input_tokens": 3763,
+                "cache_read_tokens": 508758,
+                "output_tokens": 4599,
+                "content": "# Resuming from a compaction\n\nYou are continuing work on the task described above...",
+            },
+            {
+                "step_index": 4,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-21T06:41:02Z",
+                "input_tokens": 500,
+                "output_tokens": 100,
+                "content": "# Resuming from a compaction\n\nfallback banner",
+            },
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-21T06:41:10Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 600,
+                "cache_read_tokens": 0,
+                "output_tokens": 150,
+                "content": "Discussing Resuming from a compaction in normal assistant text",
+            },
+        ])
+
+        excluded_steps: set[int] = set()
+        rows, errs, _ = antigravity_source.parse_transcript(
+            tpath, conv_id, dt.timezone.utc, excluded_steps=excluded_steps
+        )
+        self.assertEqual(errs, 0)
+        self.assertEqual([r["step_index"] for r in rows], [1, 5])
+        self.assertEqual(excluded_steps, {3, 4})
+
+        # Fresh scan must exclude both compaction records and keep both real responses.
+        db = DashboardDB(self.root / "usage.sqlite3", roots=[self.codex_empty],
+                         timezone_name="UTC", antigravity_root=self.brain)
+        self.addCleanup(db.close)
+        first = db.scan()
+        self.assertEqual(first.antigravity_rows_read, 2)
+        summary = db.dashboard(0, source_kind="antigravity")["summary"]
+        self.assertEqual(summary["request_count"], 2)
+        self.assertEqual(summary["input_tokens"], 5600)
+        self.assertEqual(summary["output_tokens"], 350)
+        self.assertEqual(summary["total_tokens"], 5950)
+        models = {r["model"] for r in db.requests(days=0, source_kind="antigravity")["data"]}
+        self.assertEqual(models, {"gemini-4-neon-high"})
+
+        # Simulate legacy DB (older ANTIGRAVITY_PARSER_VERSION) that already ingested and
+        # retained step 3 (CHECKPOINT, model='unknown') in history_requests.
+        legacy_key = hashlib.sha256(f"antigravity\x00{conv_id}\x003".encode("utf-8")).digest()
+        legacy_row = {
+            "source_kind": "antigravity",
+            "source_path": str(tpath),
+            "source_line": 3,
+            "step_index": 3,
+            "conversation_id": conv_id,
+            "timestamp": "2026-12-21T06:41:01+00:00",
+            "day": "2026-12-21",
+            "hour": 6,
+            "response_id": f"antigravity:{conv_id}:step:3",
+            "thread_id": f"antigravity:{conv_id}",
+            "thread_key": hashlib.sha256(f"antigravity:{conv_id}".encode("utf-8")).hexdigest(),
+            "parent_thread_id": None,
+            "parent_thread_key": None,
+            "task_id": hashlib.sha256(f"antigravity:{conv_id}".encode("utf-8")).hexdigest(),
+            "agent_role": "main",
+            "provider": "antigravity",
+            "model": "unknown",
+            "workspace": "Antigravity",
+            "input_tokens": 512521,
+            "output_tokens": 4599,
+            "cached_input_tokens": 508758,
+            "cache_write_input_tokens": 0,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 517120,
+            "cache_read_available": 1,
+            "cache_write_available": 0,
+            "api_call_count": 1,
+            "speed_group_key": None,
+            "speed_output_tokens": 0,
+            "speed_duration_ms": None,
+            "speed_exclusion_reason": antigravity_source.EXCLUSION,
+            "ttft_ms": None,
+            "request_duration_estimate_ms": None,
+            "request_output_tokens_per_second_estimate": None,
+            "request_timing_source": None,
+            "request_speed_exclusion_reason": "missing_end_timestamp",
+            "context_window_tokens": None,
+            "context_input_tokens": None,
+            "context_observed_at": None,
+        }
+        with db._lock:
+            file_id = db._connection.execute(
+                "SELECT id FROM source_files WHERE path=?", (str(tpath),)
+            ).fetchone()[0]
+            snap_id = db._store_snapshot(legacy_key, legacy_row)
+            db._store_source(file_id, legacy_key, snap_id, 3)
+            db._retain_snapshot(legacy_key, snap_id)
+            db._rebuild_logical_records({legacy_key})
+            db._connection.execute(
+                "UPDATE source_files SET parser_version=? WHERE id=?",
+                (backend_mod.ANTIGRAVITY_PARSER_VERSION - 1, file_id),
+            )
+            db._connection.commit()
+            db._data_version += 1
+
+        # Verify the legacy compaction row is present before rescan.
+        before = db.dashboard(0, source_kind="antigravity")["summary"]
+        self.assertEqual(before["request_count"], 3)
+        self.assertEqual(before["total_tokens"], 5950 + 517120)
+
+        # Upgrade rescan must retire the retained compaction row while preserving real rows.
+        rescan = db.scan()
+        self.assertEqual(rescan.files_scanned, 1)
+        after = db.dashboard(0, source_kind="antigravity")["summary"]
+        self.assertEqual(after["request_count"], 2)
+        self.assertEqual(after["total_tokens"], 5950)
+        models_after = {r["model"] for r in db.requests(days=0, source_kind="antigravity")["data"]}
+        self.assertEqual(models_after, {"gemini-4-neon-high"})
+
     def test_diagnostics_and_repricing(self):
         conv_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
         _write_transcript(self.brain, conv_id, [{

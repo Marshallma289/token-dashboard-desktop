@@ -30,6 +30,8 @@ _WRITE_TOOL_NAMES = frozenset({
     'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
 })
 _INVALID_SEG_CHARS = set('*?<>|"')
+_COMPACTION_TYPES = frozenset({'CHECKPOINT', 'COMPACTION', 'CONTEXT_COMPACTION'})
+_COMPACTION_CONTENT_MARKER = 'resuming from a compaction'
 
 
 def resolve_antigravity_root(path=None) -> Path:
@@ -329,12 +331,26 @@ def _token_source(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _is_compaction_entry(obj: Dict[str, Any]) -> bool:
+    """Return True for Antigravity context-compaction / system checkpoint events."""
+    entry_type = str(obj.get('type') or '').strip().upper()
+    if entry_type in _COMPACTION_TYPES:
+        return True
+    entry_source = str(obj.get('source') or '').strip().upper()
+    content = obj.get('content')
+    if entry_source == 'SYSTEM' and isinstance(content, str):
+        if _COMPACTION_CONTENT_MARKER in content[:256].lower():
+            return True
+    return False
+
+
 def parse_transcript(
     path: Path,
     conversation_id: str,
     timezone: Optional[dt.tzinfo] = None,
     *,
     conv_meta: Optional[Dict[str, Any]] = None,
+    excluded_steps: Optional[set] = None,
 ) -> Tuple[List[Dict[str, Any]], int, Dict[str, str]]:
     """Parse an Antigravity transcript.jsonl into normalized request records."""
     tz = timezone or dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
@@ -405,6 +421,14 @@ def parse_transcript(
         if src is None:
             continue
 
+        raw_step = obj.get('step_index')
+        step_index = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else line_no
+
+        if _is_compaction_entry(obj):
+            if excluded_steps is not None:
+                excluded_steps.add(step_index)
+            continue
+
         uncached_input = _as_int(src.get('input_tokens')) or 0
         has_cache_read = 'cache_read_tokens' in src or 'cached_input_tokens' in src
         cached_input = (_as_int(src.get('cache_read_tokens'))
@@ -427,9 +451,6 @@ def parse_transcript(
         total_tokens = total_input + output_tokens
         if total_tokens <= 0:
             continue
-
-        raw_step = obj.get('step_index')
-        step_index = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else line_no
 
         created_raw = obj.get('created_at') if obj.get('created_at') is not None else obj.get('timestamp')
         cur_dt = _parse_datetime(created_raw, tz, fallback=fallback_mtime)

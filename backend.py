@@ -46,7 +46,7 @@ APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = local_data_dir() / "usage.sqlite3"
 DEFAULT_PROVIDER_CONFIG = APP_DIR / "providers.json"
 PARSER_SCHEMA_VERSION = 8
-ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 1
+ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 2
 DEFAULT_SCAN_INTERVAL_SECONDS = 60.0
 APP_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
 VALID_SOURCE_KINDS = ("codex", "hermes", "antigravity")
@@ -3498,9 +3498,14 @@ class DashboardDB:
                 result.files_unchanged += 1
                 total_records_seen += int(prev["record_count"] or 0)
                 continue
+            excluded_steps: set[int] = set()
             try:
                 rows, p_err, links = parse_transcript(
-                    tpath, conv_id, self.timezone, conv_meta=conv_metadata.get(conv_id.lower())
+                    tpath,
+                    conv_id,
+                    self.timezone,
+                    conv_meta=conv_metadata.get(conv_id.lower()),
+                    excluded_steps=excluded_steps,
                 )
             except OSError:
                 result.antigravity_source_errors += 1
@@ -3510,7 +3515,7 @@ class DashboardDB:
             for child_id, parent_id in links.items():
                 all_parent_links.setdefault(child_id, parent_id)
             total_records_seen += len(rows)
-            staged_files.append((path_str, st, conv_id, rows, p_err))
+            staged_files.append((path_str, st, conv_id, rows, p_err, excluded_steps))
 
         if all_parent_links or conv_metadata:
             conv_workspaces: Dict[str, str] = {}
@@ -3520,12 +3525,12 @@ class DashboardDB:
                     base = ws_root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
                     if base:
                         generic_workspaces.add(base)
-            for _, _, cid, rows, _ in staged_files:
+            for _, _, cid, rows, _, _ in staged_files:
                 if rows:
                     ws = rows[0].get("workspace")
                     if isinstance(ws, str) and ws and ws not in generic_workspaces:
                         conv_workspaces[cid.lower()] = ws
-            for _, _, _, rows, _ in staged_files:
+            for _, _, _, rows, _, _ in staged_files:
                 for row in rows:
                     cid_low = str(row["conversation_id"]).lower()
                     parent_conv = all_parent_links.get(cid_low)
@@ -3556,7 +3561,7 @@ class DashboardDB:
                     affected: set[bytes] = set()
                     all_keys: List[bytes] = []
                     per_file_staged = []
-                    for path_str, st, conv_id, rows, p_err in staged_files:
+                    for path_str, st, conv_id, rows, p_err, excluded_steps in staged_files:
                         file_staged = []
                         for row in rows:
                             if cutoff_str and row["day"] < cutoff_str:
@@ -3566,9 +3571,15 @@ class DashboardDB:
                             ).digest()
                             file_staged.append((key, row))
                             all_keys.append(key)
-                        per_file_staged.append((path_str, st, rows, p_err, file_staged))
+                        retired_keys = [
+                            hashlib.sha256(
+                                f"antigravity\0{conv_id}\0{step_idx}".encode("utf-8")
+                            ).digest()
+                            for step_idx in excluded_steps
+                        ]
+                        per_file_staged.append((path_str, st, rows, p_err, file_staged, retired_keys))
                     self._prefetch_existing_rates(all_keys)
-                    for path_str, st, rows, p_err, file_staged in per_file_staged:
+                    for path_str, st, rows, p_err, file_staged, retired_keys in per_file_staged:
                         self._connection.execute(
                             """INSERT INTO source_files
                                (path,mtime_ns,size,scanned_at,record_count,timezone,parser_version,usage_format)
@@ -3585,7 +3596,16 @@ class DashboardDB:
                         file_id = self._connection.execute(
                             "SELECT id FROM source_files WHERE path=?", (path_str,)
                         ).fetchone()[0]
-                        affected.update(self._detach_source(file_id, retire_missing=False))
+                        keep_keys = {key for key, _ in file_staged}
+                        if retired_keys:
+                            keep_keys.update(retired_keys)
+                        affected.update(self._detach_source(file_id, keep_keys=keep_keys, retire_missing=False))
+                        if retired_keys:
+                            self._connection.executemany(
+                                "UPDATE history_requests SET retained_snapshot_id=NULL WHERE logical_key=?",
+                                [(key,) for key in retired_keys],
+                            )
+                            affected.update(retired_keys)
                         for key, row in file_staged:
                             self._store_source(file_id, key, self._store_snapshot(key, row), row["source_line"])
                             affected.add(key)

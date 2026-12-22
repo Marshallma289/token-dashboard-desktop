@@ -1,5 +1,10 @@
 # Codex Token Dashboard
 
+## 1.11.1 排除 Antigravity 上下文压缩记录
+
+- **不再统计 Antigravity 压缩上下文记录**：扫描 Antigravity 会话日志时，自动跳过上下文压缩产生的系统检查点记录（`type: "CHECKPOINT"` 及 `source: "SYSTEM"` 的 `# Resuming from a compaction` 记录，覆盖手动 `/compact` 与自动压缩），避免无模型名的压缩检查点以 `unknown` 模型计入总用量与未计价告警。
+- **升级自动清理历史压缩记录**：递增 Antigravity 解析版本号，升级后自动重扫一次本机 Antigravity 日志，精准移除旧数据库中已入库并留存的历史压缩检查点记录，不影响正常模型请求与已删日志的历史留存。
+
 ## 1.11.0 技能库自定义保存位置、GitHub 账号绑定与请求优化
 
 ### 技能库自定义保存位置

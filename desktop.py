@@ -872,6 +872,14 @@ def run_self_test() -> Mapping[str, Any]:
             "gui_tested": False, "speed_sample_count": 2, "output_tokens_per_second": 33.3333, "checks": checks}
 
 
+def _attach_window_event(window: Any, name: str, handler: Callable[..., Any]) -> None:
+    events = getattr(window, "events", None)
+    event = getattr(events, name, None)
+    if event is None or not callable(getattr(event, "__iadd__", None)):
+        return
+    event += handler
+
+
 def _create_dashboard_window(webview, url, bridge):
     """Use the exact same native window and real JS bridge in smoke and production."""
     window = webview.create_window(
@@ -1225,11 +1233,11 @@ def main() -> int:
             if autostart_launch and started and tray.should_hide_on_close():
                 tray.hide_window()
 
-        window.events.shown += _on_shown
-        window.events.closing += tray.on_window_closing
+        _attach_window_event(window, "shown", _on_shown)
+        _attach_window_event(window, "closing", tray.on_window_closing)
         job_path = Path(sys.argv[sys.argv.index('--update-job') + 1]) if '--update-job' in sys.argv else None
         if job_path is not None:
-            window.events.loaded += lambda: confirm_startup(job_path)
+            _attach_window_event(window, "loaded", lambda: confirm_startup(job_path))
         if getattr(sys, 'frozen', False):
             threading.Thread(target=cleanup_completed_updates, args=(installation_dir(), local_data_dir(), job_path), daemon=True, name='desktop-update-cleanup').start()
         _start_desktop_gui(webview)

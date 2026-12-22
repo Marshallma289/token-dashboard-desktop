@@ -21,6 +21,13 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from backend import APP_VERSION, DashboardDB, DashboardService, create_server, safe_csv_row, local_data_dir
+from desktop_tray import (
+    DesktopTrayController,
+    autostart_supported,
+    get_autostart_enabled,
+    set_autostart_enabled,
+    tray_supported,
+)
 from skills_service import check_dependencies as check_skills_dependencies
 from skills_service import forget_endpoint as forget_skills_endpoint
 from skills_service import publish_endpoint as publish_skills_endpoint
@@ -162,6 +169,35 @@ def _configured_skills_data_dir() -> Path:
     return path
 
 
+def _configured_minimize_to_tray() -> bool:
+    with _PREFERENCES_LOCK:
+        try:
+            return bool(_read_preferences().get("minimize_to_tray", False))
+        except (OSError, ValueError):
+            return False
+
+
+def _configured_cost_mode() -> str:
+    with _PREFERENCES_LOCK:
+        try:
+            mode = _read_preferences().get("cost_mode")
+            return mode if mode in ("before", "after") else "after"
+        except (OSError, ValueError):
+            return "after"
+
+
+def _tray_icon_candidates() -> tuple[Path, ...]:
+    icon_name = "app-icon.icns" if sys.platform == "darwin" else "app-icon.ico"
+    candidates = [
+        application_dir() / "assets" / icon_name,
+        Path(__file__).resolve().parent / "assets" / icon_name,
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.insert(0, Path(meipass) / "assets" / icon_name)
+    return tuple(candidates)
+
+
 def dashboard_csv(rows: Iterable[Mapping[str, Any]]) -> str:
     """Return an Excel-friendly CSV for the currently filtered model rows."""
     output = io.StringIO(newline="")
@@ -299,14 +335,21 @@ class DesktopBridge:
         # Keep the native window private; exposing it makes the bridge walker
         # recursively inspect WinForms/WebView2 objects in frozen builds.
         self._window: Any = None
+        self._tray: Any = None
         self._preferences_lock = _PREFERENCES_LOCK
         self._runtime = runtime
         self._data_lock = threading.Lock()
         self._updater: Optional[Updater] = None
 
+    def _prepare_update_exit(self) -> None:
+        if self._tray is not None:
+            self._tray.prepare_exit()
+        if self._window is not None:
+            self._window.destroy()
+
     def _update_manager(self) -> Updater:
         if self._updater is None:
-            self._updater = Updater(local_data_dir(), lambda: self._window.destroy())
+            self._updater = Updater(local_data_dir(), self._prepare_update_exit)
         return self._updater
 
     def get_update_status(self) -> Mapping[str, Any]:
@@ -334,9 +377,71 @@ class DesktopBridge:
         with self._preferences_lock:
             try:
                 _write_preferences(changes)
+                if "cost_mode" in changes and self._tray is not None:
+                    self._tray.notify_stats_changed()
                 return {"ok": True}
             except (OSError, ValueError):
                 return {"ok": False, "error": "无法保存显示设置"}
+
+    def _desktop_settings_payload(self) -> dict[str, Any]:
+        return {
+            "minimize_to_tray": _configured_minimize_to_tray(),
+            "tray_supported": tray_supported(),
+            "launch_at_startup": get_autostart_enabled(),
+            "autostart_supported": autostart_supported(),
+        }
+
+    def get_desktop_settings(self) -> Mapping[str, Any]:
+        try:
+            return {"ok": True, "settings": self._desktop_settings_payload()}
+        except Exception as error:
+            return {"ok": False, "error": f"无法读取桌面设置：{error}"}
+
+    def save_desktop_settings(self, settings: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not isinstance(settings, Mapping):
+            return {"ok": False, "error": "无效的桌面设置"}
+        allowed = {"minimize_to_tray", "launch_at_startup"}
+        unknown = set(settings).difference(allowed)
+        if unknown or not settings:
+            return {"ok": False, "error": "无效的桌面设置"}
+        if any(not isinstance(settings[k], bool) for k in settings):
+            return {"ok": False, "error": "开关选项必须为布尔值"}
+
+        pref_changes: dict[str, Any] = {}
+        if "launch_at_startup" in settings:
+            startup_res = set_autostart_enabled(bool(settings["launch_at_startup"]))
+            if not startup_res.get("ok"):
+                return {
+                    "ok": False,
+                    "error": str(startup_res.get("error") or "无法更新开机自启设置"),
+                    "settings": self._desktop_settings_payload(),
+                }
+            pref_changes["launch_at_startup"] = bool(settings["launch_at_startup"])
+
+        if "minimize_to_tray" in settings:
+            want_tray = bool(settings["minimize_to_tray"])
+            if want_tray and not tray_supported():
+                return {
+                    "ok": False,
+                    "error": "当前系统暂不支持系统托盘",
+                    "settings": self._desktop_settings_payload(),
+                }
+            pref_changes["minimize_to_tray"] = want_tray
+
+        with self._preferences_lock:
+            try:
+                _write_preferences(pref_changes)
+            except (OSError, ValueError):
+                return {
+                    "ok": False,
+                    "error": "无法保存桌面设置",
+                    "settings": self._desktop_settings_payload(),
+                }
+
+        if "minimize_to_tray" in pref_changes and self._tray is not None:
+            self._tray.set_enabled(pref_changes["minimize_to_tray"])
+
+        return {"ok": True, "settings": self._desktop_settings_payload()}
 
     def load_layout(self) -> Mapping[str, Any]:
         """Layout survives private WebView sessions and changing loopback ports."""
@@ -368,7 +473,11 @@ class DesktopBridge:
 
     def get_data_settings(self) -> Mapping[str, Any]:
         try:
-            payload: dict[str, Any] = {"ok": True, "settings": self._data_database().data_settings()}
+            payload: dict[str, Any] = {
+                "ok": True,
+                "settings": self._data_database().data_settings(),
+                "desktop": self._desktop_settings_payload(),
+            }
             if self._runtime is not None:
                 payload["skills"] = self._runtime.server.skills_service.storage_settings()
             return payload
@@ -543,6 +652,9 @@ class DesktopBridge:
 
     def attach_window(self, window: Any) -> None:
         self._window = window
+
+    def attach_tray(self, tray: Any) -> None:
+        self._tray = tray
 
     def save_csv(self, filename: str, content: str) -> Mapping[str, Any]:
         if self._window is None:
@@ -1083,18 +1195,38 @@ def main() -> int:
 
     runtime: Optional[DesktopRuntime] = None
     bridge: Optional[DesktopBridge] = None
+    tray: Optional[DesktopTrayController] = None
     try:
         # Older helpers launch the replacement from the update staging folder.
         # Leave that folder before the cleanup worker removes it on Windows.
         if getattr(sys, 'frozen', False) and '--update-job' in sys.argv:
             os.chdir(installation_dir())
         _wait_for_webview_cleanup()
+        autostart_launch = '--autostart' in sys.argv
         hermes_arg = Path(sys.argv[sys.argv.index('--hermes-db') + 1]) if '--hermes-db' in sys.argv else None
         ag_arg = Path(sys.argv[sys.argv.index('--antigravity-root') + 1]) if '--antigravity-root' in sys.argv else None
         runtime = DesktopRuntime(hermes_db=hermes_arg, antigravity_root=ag_arg)
         url = runtime.start()
         bridge = DesktopBridge(runtime)
         window = _create_dashboard_window(webview, url, bridge)
+        tray = DesktopTrayController(
+            runtime,
+            enabled=_configured_minimize_to_tray(),
+            cost_mode_getter=_configured_cost_mode,
+            icon_candidates=_tray_icon_candidates(),
+        )
+        tray.attach_window(window)
+        bridge.attach_tray(tray)
+
+        def _on_shown() -> None:
+            if tray is None:
+                return
+            started = tray.start()
+            if autostart_launch and started and tray.should_hide_on_close():
+                tray.hide_window()
+
+        window.events.shown += _on_shown
+        window.events.closing += tray.on_window_closing
         job_path = Path(sys.argv[sys.argv.index('--update-job') + 1]) if '--update-job' in sys.argv else None
         if job_path is not None:
             window.events.loaded += lambda: confirm_startup(job_path)
@@ -1106,6 +1238,8 @@ def main() -> int:
         _show_startup_error(f"客户端无法启动：\n{error}")
         return 1
     finally:
+        if tray is not None:
+            tray.prepare_exit()
         if runtime is not None:
             runtime.stop()
             _record_clean_exit()

@@ -5,12 +5,17 @@
   const nf = new Intl.NumberFormat('zh-CN');
   const bridgeMethods = ['get_data_settings', 'preview_data_cleanup', 'clean_history', 'choose_data_directory', 'set_data_directory'];
   const skillsStorageMethods = ['choose_skills_storage_directory', 'set_skills_storage_directory'];
+  const desktopBehaviorMethods = ['get_desktop_settings', 'save_desktop_settings'];
   const dialog = $('#dataSettingsDialog');
   const openButton = $('#dataSettingsButton');
   const directoryInput = $('#dataDirectoryInput');
   const skillsSection = $('#skillsLocationSection');
   const skillsDirectoryInput = $('#skillsDirectoryInput');
   const skillsRemoveOldCheckbox = $('#skillsRemoveOldCheckbox');
+  const desktopSection = $('#desktopBehaviorSection');
+  const minimizeToTrayCheckbox = $('#minimizeToTrayCheckbox');
+  const launchAtStartupCheckbox = $('#launchAtStartupCheckbox');
+  const desktopBehaviorNote = $('#desktopBehaviorNote');
   const daysInput = $('#cleanupDaysInput');
   const status = $('#dataSettingsStatus');
 
@@ -18,6 +23,7 @@
     busy: false,
     settings: null,
     skills: null,
+    desktop: null,
     preview: null,
     returnFocus: null,
     cleanupDaysTouched: false
@@ -30,6 +36,10 @@
 
   function hasSkillsStorage(api = bridge()) {
     return Boolean(api && skillsStorageMethods.every(name => typeof api[name] === 'function'));
+  }
+
+  function hasDesktopBehavior(api = bridge()) {
+    return Boolean(api && desktopBehaviorMethods.every(name => typeof api[name] === 'function'));
   }
 
   function messageOf(error, fallback) {
@@ -46,6 +56,10 @@
     dialog.querySelectorAll('button, input').forEach(control => {
       control.disabled = state.busy && !['dataSettingsCloseIcon', 'dataSettingsCloseButton'].includes(control.id);
     });
+    if (!state.busy && state.desktop) {
+      if (minimizeToTrayCheckbox && state.desktop.tray_supported === false) minimizeToTrayCheckbox.disabled = true;
+      if (launchAtStartupCheckbox && state.desktop.autostart_supported === false) launchAtStartupCheckbox.disabled = true;
+    }
   }
 
   function validDays({ showError = true } = {}) {
@@ -105,6 +119,57 @@
     if (hasSkillsStorage()) skillsSection.hidden = false;
   }
 
+  function applyDesktopSettings(desktop) {
+    if (!desktopSection || !desktop || typeof desktop !== 'object') return;
+    state.desktop = { ...(state.desktop || {}), ...desktop };
+    const traySupported = desktop.tray_supported !== false;
+    const autostartSupported = desktop.autostart_supported !== false;
+    if (minimizeToTrayCheckbox) {
+      minimizeToTrayCheckbox.checked = Boolean(desktop.minimize_to_tray);
+      minimizeToTrayCheckbox.disabled = !traySupported;
+    }
+    if (launchAtStartupCheckbox) {
+      launchAtStartupCheckbox.checked = Boolean(desktop.launch_at_startup);
+      launchAtStartupCheckbox.disabled = !autostartSupported;
+    }
+    if (desktopBehaviorNote) {
+      desktopBehaviorNote.textContent = desktop.minimize_to_tray
+        ? '系统托盘已启用：关闭窗口将最小化到托盘，退出应用请从托盘菜单选择“退出应用”。'
+        : '修改后立即生效；开启托盘后，点击托盘图标可随时唤起主窗口。';
+    }
+    if (hasDesktopBehavior()) desktopSection.hidden = false;
+  }
+
+  async function saveDesktopBehavior(changes) {
+    const api = bridge();
+    if (!hasDesktopBehavior(api) || state.busy) return;
+    setBusy(true);
+    setStatus('正在保存桌面设置…');
+    try {
+      const result = await api.save_desktop_settings(changes);
+      if (result && result.settings && typeof result.settings === 'object') {
+        applyDesktopSettings(result.settings);
+      }
+      if (!result || !result.ok) {
+        setStatus(result && result.error ? String(result.error) : '无法保存桌面设置。', true);
+        return;
+      }
+      const notes = [];
+      if ('minimize_to_tray' in changes) {
+        notes.push(changes.minimize_to_tray ? '已开启“关闭窗口时最小化到系统托盘”。' : '已关闭“最小化到系统托盘”，关闭窗口将直接退出。');
+      }
+      if ('launch_at_startup' in changes) {
+        notes.push(changes.launch_at_startup ? '已开启开机自动启动。' : '已关闭开机自动启动。');
+      }
+      setStatus(notes.join(' ') || '桌面设置已保存。');
+    } catch (error) {
+      if (state.desktop) applyDesktopSettings(state.desktop);
+      setStatus(`无法保存桌面设置。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function applySettings(settings, { adoptCleanupDays = false } = {}) {
     if (!settings || typeof settings !== 'object') return;
     state.settings = { ...(state.settings || {}), ...settings };
@@ -158,6 +223,7 @@
       }
       applySettings(result.settings, { adoptCleanupDays: !state.cleanupDaysTouched });
       if (result.skills && typeof result.skills === 'object') applySkillsSettings(result.skills);
+      if (result.desktop && typeof result.desktop === 'object') applyDesktopSettings(result.desktop);
       setStatus('');
     } catch (error) {
       setStatus(`无法读取数据设置；当前保存位置未更改。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
@@ -172,6 +238,7 @@
     clearPreview();
     setStatus('');
     if (skillsSection) skillsSection.hidden = !hasSkillsStorage();
+    if (desktopSection) desktopSection.hidden = !hasDesktopBehavior();
     dialog.showModal();
     await readSettings();
     if (focusSkills && skillsSection && !skillsSection.hidden && skillsDirectoryInput) {
@@ -416,6 +483,16 @@
     $('#saveDataDirectoryButton').addEventListener('click', saveDirectory);
     if ($('#chooseSkillsDirectoryButton')) $('#chooseSkillsDirectoryButton').addEventListener('click', chooseSkillsDirectory);
     if ($('#saveSkillsDirectoryButton')) $('#saveSkillsDirectoryButton').addEventListener('click', saveSkillsDirectory);
+    if (minimizeToTrayCheckbox) {
+      minimizeToTrayCheckbox.addEventListener('change', () => {
+        void saveDesktopBehavior({ minimize_to_tray: Boolean(minimizeToTrayCheckbox.checked) });
+      });
+    }
+    if (launchAtStartupCheckbox) {
+      launchAtStartupCheckbox.addEventListener('change', () => {
+        void saveDesktopBehavior({ launch_at_startup: Boolean(launchAtStartupCheckbox.checked) });
+      });
+    }
     $('#previewCleanupButton').addEventListener('click', previewCleanup);
     $('#confirmCleanupButton').addEventListener('click', confirmCleanup);
     $('#cancelCleanupButton').addEventListener('click', () => {
@@ -455,6 +532,7 @@
     if (api) {
       openButton.hidden = false;
       if (skillsSection) skillsSection.hidden = !hasSkillsStorage(api);
+      if (desktopSection) desktopSection.hidden = !hasDesktopBehavior(api);
     }
   }
 

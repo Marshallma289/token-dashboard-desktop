@@ -1,5 +1,17 @@
 # Codex Token Dashboard
 
+## 1.12.0 在线模型定价同步、系统托盘与开机自启
+
+### 在线拉取模型定价（models.dev / modelinfo.dev）
+
+- **双公开数据源一键拉取与预览**：在「价格与数据 → 价格规则」的「在线参考价同步」区域中，可选择 `models.dev`（`https://models.dev/api.json`，含长上下文阶梯价与主流厂商去重）或 `modelinfo.dev`（`https://modelinfo.dev/v1/models`，优先采用 USD 百万 Token 单价）拉取最新公开参考价，应用前会展示可补齐的本机未计价模型、新增/变更数量与单价对照表。
+- **自定义规则始终优先**：同步的在线参考价保存在本机数据库，绝不覆盖用户自定义价格规则，也不改动已冻结的历史费用；默认保留内置特例价（如 DeepSeek 峰谷与 Gemini 缓存写入生效日），也支持按需勾选同时更新内置参考价或随时「恢复内置默认」。同步完成后可配合「仅补算未计价」一键回填历史缺价记录。
+
+### 系统托盘与开机自启
+
+- **最小化到系统托盘**：在侧栏「数据管理 → 系统托盘与开机自启」中可开启「关闭窗口时最小化到系统托盘」（复用 Windows WinForms / macOS AppKit 原生托盘，无额外第三方依赖）。托盘悬停提示与托盘菜单实时显示「今日 Token / 今日预估费用 / 今日缓存命中率」，支持点击唤起主窗口、立即刷新数据与退出应用。
+- **跨平台开机自启**：支持 Windows（当前用户注册表启动项）与 macOS（`~/Library/LaunchAgents`）一键开关开机自启；同时开启托盘时自动以 `--autostart` 静默驻留托盘。
+
 ## 1.11.1 排除 Antigravity 上下文压缩记录
 
 - **不再统计 Antigravity 压缩上下文记录**：扫描 Antigravity 会话日志时，自动跳过上下文压缩产生的系统检查点记录（`type: "CHECKPOINT"` 及 `source: "SYSTEM"` 的 `# Resuming from a compaction` 记录，覆盖手动 `/compact` 与自动压缩），避免无模型名的压缩检查点以 `unknown` 模型计入总用量与未计价告警。

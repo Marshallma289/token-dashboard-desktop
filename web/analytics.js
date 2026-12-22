@@ -109,7 +109,7 @@
     });
     let result = {};
     try { result = await response.json(); } catch (_) { /* empty body */ }
-    if (!response.ok) throw new Error(str(get(result, 'error', 'message'), `HTTP ${response.status}`));
+    if (!response.ok) throw new Error(str(get(result, 'message', 'error'), `HTTP ${response.status}`));
     return result;
   }
 
@@ -1021,7 +1021,9 @@
       const payload = await readJson('/api/pricing');
       state.pricingRules = Array.isArray(payload.rules) ? payload.rules : [];
       state.catalog = payload.catalog && typeof payload.catalog === 'object' ? payload.catalog : payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : {};
+      state.pricingSync = payload.sync && typeof payload.sync === 'object' ? payload.sync : null;
       renderPricing();
+      renderPricingSync();
       showStatus($('#pricingStatus'), '');
     } catch (error) {
       state.pricingUnavailable = true;
@@ -1040,6 +1042,141 @@
     refreshPricingProviderOptions();
     const catalog = catalogEntries();
     $('#pricingCatalogSelect').innerHTML = '<option value="">选择内置模型后自动填充价格</option>' + catalog.map((item, index) => `<option value="${index}">${esc(item.model)}${item.provider !== '*' ? ` · ${esc(item.provider)}` : ''}</option>`).join('');
+  }
+
+  function renderPricingSync() {
+    const summaryEl = $('#pricingSyncSummary');
+    const clearBtn = $('#clearPricingSync');
+    const sourceSel = $('#pricingSyncSource');
+    const overwriteBox = $('#pricingSyncOverwriteBuiltin');
+    if (!summaryEl) return;
+    const sync = state.pricingSync;
+    const active = sync && sync.active && typeof sync.active === 'object' ? sync.active : null;
+    if (sync && Array.isArray(sync.sources) && sync.sources.length && sourceSel) {
+      const currentVal = sourceSel.value;
+      sourceSel.innerHTML = sync.sources.map(item => `<option value="${esc(item.id)}">${esc(item.name || item.id)}</option>`).join('');
+      if (active && active.source && sync.sources.some(item => item.id === active.source)) sourceSel.value = active.source;
+      else if (sync.sources.some(item => item.id === currentVal)) sourceSel.value = currentVal;
+    }
+    if (active) {
+      const modeText = active.overwrite_builtin ? '含更新内置参考价' : '保留内置模型特例价';
+      summaryEl.textContent = `已同步 ${active.source} · ${intFmt.format(active.model_count || 0)} 个模型 · ${timestamp(active.synced_at)}（${modeText}，自定义规则始终优先）`;
+      if (clearBtn) clearBtn.hidden = false;
+      if (overwriteBox && !state.pricingSyncPreview) overwriteBox.checked = Boolean(active.overwrite_builtin);
+    } else {
+      summaryEl.textContent = '当前使用内置参考价（自定义规则始终优先）。';
+      if (clearBtn) clearBtn.hidden = true;
+    }
+  }
+
+  function formatRateQuad(rates) {
+    if (!rates || typeof rates !== 'object') return '—';
+    return `${rates.input} / ${rates.cached_input} / ${rates.cache_write} / ${rates.output}`;
+  }
+
+  async function previewPricingSync() {
+    const sourceEl = $('#pricingSyncSource');
+    const overwriteEl = $('#pricingSyncOverwriteBuiltin');
+    const previewBtn = $('#previewPricingSync');
+    const clearBtn = $('#clearPricingSync');
+    const previewBox = $('#pricingSyncPreview');
+    if (!sourceEl || !previewBox) return;
+    const source = sourceEl.value || 'models.dev';
+    const overwriteBuiltin = Boolean(overwriteEl && overwriteEl.checked);
+    state.pricingSyncPreview = null;
+    previewBox.hidden = true;
+    if (previewBtn) previewBtn.disabled = true;
+    if (clearBtn) clearBtn.disabled = true;
+    showStatus($('#pricingStatus'), `正在从 ${source} 拉取公开模型定价并比对差异…`);
+    try {
+      const result = await writeJson('/api/pricing/sync/preview', { source, overwrite_builtin: overwriteBuiltin });
+      state.pricingSyncPreview = result;
+      const s = result.summary || {};
+      $('#pricingSyncPreviewSummary').textContent = `来源：${result.source}（共拉取 ${intFmt.format(result.fetched_count || 0)} 个模型，预计入库 ${intFmt.format(result.stored_count || 0)} 个；自定义规则始终优先）`;
+      const facts = [
+        ['可补齐本机未计价', `${intFmt.format(s.matched_unpriced || 0)} 个`],
+        ['新增参考价模型', `${intFmt.format(s.added || 0)} 个`],
+        ['参考价变更', `${intFmt.format(s.updated || 0)} 个`],
+        ['自定义规则保护', `${intFmt.format(s.overridden_by_custom || 0)} 个`],
+        ['保留内置特例价', `${intFmt.format(s.builtin_skipped || 0)} 个`],
+      ];
+      $('#pricingSyncPreviewFacts').innerHTML = facts.map(item => `<div class="analytics-metric"><dt>${esc(item[0])}</dt><dd>${esc(item[1])}</dd></div>`).join('');
+      const changes = Array.isArray(result.changes) ? result.changes : [];
+      const kindLabels = {
+        added: '新增',
+        updated: '变更',
+        overridden: '自定义优先',
+        builtin_skipped: '保留内置',
+      };
+      const listEl = $('#pricingSyncPreviewList');
+      if (!changes.length) {
+        listEl.innerHTML = '<p class="analytics-muted">拉取的参考价与当前生效参考价一致，无新增或变更项。</p>';
+      } else {
+        const rowsHtml = changes.slice(0, 60).map(item => {
+          const tags = [];
+          if (item.local_unpriced) tags.push('<span class="pricing-sync-tag is-unpriced">本机未计价</span>');
+          if (item.custom_protected) tags.push('<span class="pricing-sync-tag is-protected">自定义优先</span>');
+          if (!tags.length) tags.push(`<span class="pricing-sync-tag">${esc(kindLabels[item.kind] || item.kind)}</span>`);
+          return `<tr><td>${esc(item.model)}</td><td>${esc(item.provider)}</td><td>${tags.join(' ')}</td><td class="num">${esc(formatRateQuad(item.old))}</td><td class="num">${esc(formatRateQuad(item.new))}</td></tr>`;
+        }).join('');
+        const moreNote = result.changes_total > 60 ? `<p class="analytics-muted">仅展示前 60 项，共 ${intFmt.format(result.changes_total)} 项差异。</p>` : '';
+        listEl.innerHTML = `<table><thead><tr><th>模型</th><th>厂商</th><th>状态</th><th>原价（入/缓读/缓写/出）</th><th>新价（入/缓读/缓写/出）</th></tr></thead><tbody>${rowsHtml}</tbody></table>${moreNote}`;
+      }
+      previewBox.hidden = false;
+      showStatus($('#pricingStatus'), '');
+    } catch (error) {
+      showStatus($('#pricingStatus'), `在线拉取失败：${error.message}`, true);
+    } finally {
+      if (previewBtn) previewBtn.disabled = false;
+      if (clearBtn) clearBtn.disabled = false;
+    }
+  }
+
+  async function confirmPricingSync() {
+    if (!state.pricingSyncPreview || !state.pricingSyncPreview.preview_token) return;
+    const confirmBtn = $('#confirmPricingSync');
+    if (confirmBtn) confirmBtn.disabled = true;
+    try {
+      const result = await writeJson('/api/pricing/sync/apply', { preview_token: state.pricingSyncPreview.preview_token });
+      state.pricingRules = Array.isArray(result.rules) ? result.rules : state.pricingRules;
+      state.catalog = result.catalog && typeof result.catalog === 'object' ? result.catalog : state.catalog;
+      state.pricingSync = result.sync && typeof result.sync === 'object' ? result.sync : state.pricingSync;
+      const applied = result.applied || {};
+      const matched = applied.summary && applied.summary.matched_unpriced || 0;
+      state.pricingSyncPreview = null;
+      $('#pricingSyncPreview').hidden = true;
+      renderPricing();
+      renderPricingSync();
+      const hint = matched > 0 ? `检测到 ${intFmt.format(matched)} 个本机未计价模型已匹配参考价，可点击下方“仅补算未计价”回填历史费用。` : '后续新请求将自动按最新参考价估算（自定义规则始终优先）。';
+      showStatus($('#pricingStatus'), `已同步 ${applied.source || ''} 参考价（${intFmt.format(applied.model_count || 0)} 个模型）。${hint}`);
+      if (window.CodexDashboard) window.CodexDashboard.refresh();
+    } catch (error) {
+      showStatus($('#pricingStatus'), `应用同步参考价失败：${error.message}`, true);
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
+    }
+  }
+
+  async function clearPricingSync() {
+    if (!window.confirm('清除已同步的在线参考价并恢复内置默认？自定义价格规则和已冻结的历史费用不会受影响。')) return;
+    const clearBtn = $('#clearPricingSync');
+    if (clearBtn) clearBtn.disabled = true;
+    try {
+      const result = await writeJson('/api/pricing/sync/clear', {});
+      state.pricingRules = Array.isArray(result.rules) ? result.rules : state.pricingRules;
+      state.catalog = result.catalog && typeof result.catalog === 'object' ? result.catalog : state.catalog;
+      state.pricingSync = result.sync && typeof result.sync === 'object' ? result.sync : null;
+      state.pricingSyncPreview = null;
+      if ($('#pricingSyncPreview')) $('#pricingSyncPreview').hidden = true;
+      renderPricing();
+      renderPricingSync();
+      showStatus($('#pricingStatus'), '已恢复内置参考价（自定义价格规则保留）。');
+      if (window.CodexDashboard) window.CodexDashboard.refresh();
+    } catch (error) {
+      showStatus($('#pricingStatus'), `恢复内置默认失败：${error.message}`, true);
+    } finally {
+      if (clearBtn) clearBtn.disabled = false;
+    }
   }
 
   function refreshPricingProviderOptions() {
@@ -1346,6 +1483,10 @@
       $('#pricingModel').value = action.dataset.fillModel;
       $('#priceInput').focus();
     });
+    $('#previewPricingSync')?.addEventListener('click', previewPricingSync);
+    $('#cancelPricingSync')?.addEventListener('click', () => { state.pricingSyncPreview = null; if ($('#pricingSyncPreview')) $('#pricingSyncPreview').hidden = true; });
+    $('#confirmPricingSync')?.addEventListener('click', confirmPricingSync);
+    $('#clearPricingSync')?.addEventListener('click', clearPricingSync);
     $('#previewMissingPrices')?.addEventListener('click', () => previewReprice(true));
     $('#previewReprice').addEventListener('click', () => previewReprice(false));
     $('#cancelReprice').addEventListener('click', () => { state.preview = null; $('#repricePreview').hidden = true; });

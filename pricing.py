@@ -624,10 +624,59 @@ def compute_cost_breakdown(
     }
 
 
+def builtin_reference_models() -> Dict[str, Dict[str, object]]:
+    """Return a summary mapping of static built-in priced model rates."""
+    result: Dict[str, Dict[str, object]] = {}
+    for model, (short, long) in OPENAI_RATES.items():
+        result[model] = {
+            "model": model, "provider": "openai",
+            "input": short.input, "cached_input": short.cached_input,
+            "cache_write": short.cache_write, "output": short.output,
+            "has_long_context": long is not None, "source": OPENAI_PRICING_URL,
+        }
+    for model, rates in DEEPSEEK_RATES.items():
+        result[model] = {
+            "model": model, "provider": "deepseek",
+            "input": rates.input, "cached_input": rates.cached_input,
+            "cache_write": rates.cache_write, "output": rates.output,
+            "has_long_context": False, "source": DEEPSEEK_PRICING_URL,
+        }
+    for model, rates in QWEN_RATES.items():
+        result[model] = {
+            "model": model, "provider": "qwen",
+            "input": rates.input, "cached_input": rates.cached_input,
+            "cache_write": rates.cache_write, "output": rates.output,
+            "has_long_context": False, "source": QWEN_PRICING_URL,
+        }
+    for model, rates in XIAOMI_RATES.items():
+        result[model] = {
+            "model": model, "provider": "xiaomi",
+            "input": rates.input, "cached_input": rates.cached_input,
+            "cache_write": rates.cache_write, "output": rates.output,
+            "has_long_context": False, "source": XIAOMI_PRICING_URL,
+        }
+    for model, (short, long) in GEMINI_RATES.items():
+        result[model] = {
+            "model": model, "provider": "google",
+            "input": short.input, "cached_input": short.cached_input,
+            "cache_write": short.cache_write, "output": short.output,
+            "has_long_context": long is not None,
+            "source": GOOGLE_CLOUD_PRICING_URL if model in _HYDROGEN_HELIUM else GOOGLE_PRICING_URL,
+        }
+    for model, rates in FREE_RATES.items():
+        result[model] = {
+            "model": model, "provider": "*",
+            "input": rates.input, "cached_input": rates.cached_input,
+            "cache_write": rates.cache_write, "output": rates.output,
+            "has_long_context": False, "source": None,
+        }
+    return result
+
+
 class PricingCatalog:
     """Resolve model usage to configured or reference-rate estimates."""
 
-    def __init__(self, rules: object = None):
+    def __init__(self, rules: object = None, synced_catalog: object = None):
         self.rules = validate_pricing_rules(rules)
         self._rule_dates = {
             rule["id"]: _timestamp_utc(rule["effective_at"])
@@ -640,6 +689,76 @@ class PricingCatalog:
             self._rules_index.setdefault(key, []).append((self._rule_dates[rule["id"]], rule))
         for entries in self._rules_index.values():
             entries.sort(key=lambda item: item[0], reverse=True)
+        self.synced_catalog: Optional[Dict[str, object]] = None
+        self._synced_models: Dict[str, Dict[str, object]] = {}
+        self._synced_overwrite_builtin = False
+        if isinstance(synced_catalog, Mapping) and isinstance(synced_catalog.get("models"), Mapping):
+            self.synced_catalog = {
+                "source": str(synced_catalog.get("source") or "").strip(),
+                "source_url": str(synced_catalog.get("source_url") or "").strip(),
+                "synced_at": str(synced_catalog.get("synced_at") or "").strip(),
+                "overwrite_builtin": bool(synced_catalog.get("overwrite_builtin", False)),
+                "models": {str(k): dict(v) for k, v in synced_catalog["models"].items() if isinstance(v, Mapping)},
+            }
+            self._synced_models = self.synced_catalog["models"]  # type: ignore[assignment]
+            self._synced_overwrite_builtin = bool(self.synced_catalog["overwrite_builtin"])
+
+    def _quote_synced(
+        self,
+        raw_model: object,
+        pricing_model: str,
+        *,
+        timestamp: object,
+        input_tokens: int,
+        cached_input_tokens: int,
+        cache_write_input_tokens: int,
+        output_tokens: int,
+        aggregate: bool,
+    ) -> Optional[Quote]:
+        if not self._synced_models:
+            return None
+        entry = self._synced_models.get(pricing_model)
+        if entry is None:
+            norm_raw = _normalize_model(raw_model)
+            entry = self._synced_models.get(norm_raw)
+            if entry is None and "/" in norm_raw:
+                entry = self._synced_models.get(norm_raw.rsplit("/", 1)[-1])
+        if entry is None:
+            return None
+        rates = TokenRates(
+            float(entry["input"]),
+            float(entry["cached_input"]),
+            float(entry["cache_write"]),
+            float(entry["output"]),
+        )
+        band = "standard"
+        long_ctx = entry.get("long_context")
+        if (not aggregate and isinstance(long_ctx, Mapping)
+                and int(input_tokens or 0) > int(long_ctx.get("threshold") or 0)):
+            rates = TokenRates(
+                float(long_ctx["input"]),
+                float(long_ctx["cached_input"]),
+                float(long_ctx["cache_write"]),
+                float(long_ctx["output"]),
+            )
+            band = "long_context"
+        sync_source = str((self.synced_catalog or {}).get("source") or "online")
+        source_url = str(entry.get("source") or (self.synced_catalog or {}).get("source_url") or sync_source)
+        synced_at = str((self.synced_catalog or {}).get("synced_at") or "") or f"{PRICING_REFERENCE_DATE}T00:00:00Z"
+        return _priced_quote(
+            model=str(entry.get("model") or pricing_model),
+            rates=rates,
+            multiplier=1,
+            timestamp=timestamp,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_input_tokens=cache_write_input_tokens,
+            output_tokens=output_tokens,
+            rate_band=band,
+            source_url=source_url,
+            effective_at=synced_at,
+            note=f"来自 {sync_source} 在线同步参考价（自定义规则优先）。",
+        )
 
     def _select_rule(
         self, model: str, provider: object, timestamp: object, *, variant: str = ""
@@ -718,6 +837,16 @@ class PricingCatalog:
                 note=rule["note"],
             )
 
+        if self._synced_overwrite_builtin:
+            synced_quote = self._quote_synced(
+                model, pricing_model, timestamp=timestamp,
+                input_tokens=input_tokens, cached_input_tokens=cached_input_tokens,
+                cache_write_input_tokens=cache_write_input_tokens,
+                output_tokens=output_tokens, aggregate=aggregate,
+            )
+            if synced_quote is not None:
+                return synced_quote
+
         openai_prices = OPENAI_RATES.get(pricing_model)
         if openai_prices is not None:
             short_rates, long_rates = openai_prices
@@ -795,6 +924,16 @@ class PricingCatalog:
                 effective_at=effective,
                 note=GEMINI_NOTES.get(pricing_model),
             )
+
+        if not self._synced_overwrite_builtin:
+            synced_quote = self._quote_synced(
+                model, pricing_model, timestamp=timestamp,
+                input_tokens=input_tokens, cached_input_tokens=cached_input_tokens,
+                cache_write_input_tokens=cache_write_input_tokens,
+                output_tokens=output_tokens, aggregate=aggregate,
+            )
+            if synced_quote is not None:
+                return synced_quote
 
         return _unpriced_quote(
             pricing_model or str(model or "unknown"),
@@ -875,14 +1014,59 @@ class PricingCatalog:
             for i, row in enumerate(models):
                 if row["model"] in _HYDROGEN_HELIUM:
                     models[i] = {**row, "short_context": {**row["short_context"], "cache_write": 1.875}}
+        if self._synced_models:
+            existing_index = {str(row["model"]): idx for idx, row in enumerate(models)}
+            sync_source = str((self.synced_catalog or {}).get("source") or "online")
+            for model_id, entry in sorted(self._synced_models.items()):
+                synced_row: Dict[str, object] = {
+                    "model": model_id,
+                    "status": "priced",
+                    "standard": {
+                        "input": entry["input"],
+                        "cached_input": entry["cached_input"],
+                        "cache_write": entry["cache_write"],
+                        "output": entry["output"],
+                    },
+                    "source": entry.get("source"),
+                    "note": f"来自 {sync_source} 在线同步参考价（自定义规则优先）。",
+                }
+                if isinstance(entry.get("long_context"), Mapping):
+                    lc = entry["long_context"]
+                    synced_row["long_context"] = {
+                        "input": lc["input"],
+                        "cached_input": lc["cached_input"],
+                        "cache_write": lc["cache_write"],
+                        "output": lc["output"],
+                    }
+                idx = existing_index.get(model_id)
+                if idx is None:
+                    models.append(synced_row)
+                elif self._synced_overwrite_builtin or models[idx].get("status") == "unpriced":
+                    models[idx] = synced_row
+        sources = list(_STATIC_METADATA_SOURCES)
+        if self.synced_catalog and self.synced_catalog.get("source_url"):
+            s_url = str(self.synced_catalog["source_url"])
+            if s_url not in sources:
+                sources.append(s_url)
         return {
             "currency": "USD",
             "unit": "per_million_tokens",
             "reference_date": PRICING_REFERENCE_DATE,
             "is_estimate": True,
-            "sources": list(_STATIC_METADATA_SOURCES),
+            "sources": sources,
             "models": models,
             "rules": [dict(rule) for rule in self.rules],
+            "synced_catalog": (
+                {
+                    "source": self.synced_catalog["source"],
+                    "source_url": self.synced_catalog["source_url"],
+                    "synced_at": self.synced_catalog["synced_at"],
+                    "overwrite_builtin": self._synced_overwrite_builtin,
+                    "model_count": len(self._synced_models),
+                }
+                if self.synced_catalog
+                else None
+            ),
             "notes": list(_STATIC_METADATA_NOTES),
         }
 

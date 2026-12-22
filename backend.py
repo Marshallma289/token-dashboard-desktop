@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import stat as stat_mode
 import sys
@@ -38,7 +39,11 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pricing import PricingCatalog, canonical_model, compute_cost_breakdown, validate_pricing_rules
+from pricing import (
+    PricingCatalog, builtin_reference_models, canonical_model,
+    compute_cost_breakdown, validate_pricing_rules,
+)
+from pricing_sync import available_sync_sources, fetch_remote_catalog, validate_synced_catalog
 from skills_service import MAX_BODY, InvalidSkillsRequest, SkillsService, SkillsSyncConflict, local_data_dir
 
 
@@ -1589,6 +1594,7 @@ class DashboardDB:
         self._batch_existing_rates: Optional[Dict[bytes, str]] = None
         self._batch_snapshot_rows: Optional[Dict[int, Dict[str, Any]]] = None
         self._batch_fresh_files: Optional[Dict[int, Dict[bytes, Tuple[int, int]]]] = None
+        self._pricing_sync_previews: Dict[str, Dict[str, Any]] = {}
         self._connection = self._open_connection()
         self._connection.row_factory = sqlite3.Row
         with self._lock:
@@ -1933,8 +1939,27 @@ class DashboardDB:
             return []
         return value if isinstance(value, list) else []
 
+    def _stored_synced_pricing(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            try:
+                row = self._connection.execute(
+                    "SELECT value FROM history_meta WHERE key='synced_pricing_catalog'"
+                ).fetchone()
+            except sqlite3.DatabaseError:
+                row = None
+        if not row or not row[0]:
+            return None
+        try:
+            raw = json.loads(row[0])
+        except (ValueError, TypeError):
+            return None
+        return validate_synced_catalog(raw)
+
     def _load_pricing_catalog(self) -> None:
-        self.pricing = PricingCatalog(rules=self._stored_pricing_rules())
+        self.pricing = PricingCatalog(
+            rules=self._stored_pricing_rules(),
+            synced_catalog=self._stored_synced_pricing(),
+        )
 
     def _quote_for_usage(
         self, model: str, provider: str, timestamp: str,
@@ -4616,7 +4641,26 @@ class DashboardDB:
 
     def pricing_settings(self) -> Dict[str, Any]:
         with self._lock:
-            return {"rules": self._stored_pricing_rules(), "catalog": self.pricing.metadata()}
+            synced = self._stored_synced_pricing()
+            active_sync = (
+                {
+                    "source": synced["source"],
+                    "source_url": synced["source_url"],
+                    "synced_at": synced["synced_at"],
+                    "overwrite_builtin": bool(synced.get("overwrite_builtin", False)),
+                    "model_count": len(synced["models"]),
+                }
+                if synced
+                else None
+            )
+            return {
+                "rules": self._stored_pricing_rules(),
+                "catalog": self.pricing.metadata(),
+                "sync": {
+                    "active": active_sync,
+                    "sources": available_sync_sources(),
+                },
+            }
 
     def set_pricing_rules(self, rules: Any) -> Dict[str, Any]:
         normalized = validate_pricing_rules(rules)
@@ -4627,15 +4671,235 @@ class DashboardDB:
                 (id,rules_json,rules_hash,updated_at) VALUES (1,?,?,?)""",
                 (encoded, rules_hash, _now_iso()))
             self._connection.commit()
-            self.pricing = PricingCatalog(rules=normalized)
+            self.pricing = PricingCatalog(rules=normalized, synced_catalog=self._stored_synced_pricing())
         with self._query_lock:
             self._dashboard_cache.clear()
         return self.pricing_settings()
 
     def _pricing_rules_hash(self) -> str:
         rules = validate_pricing_rules(getattr(self.pricing, "rules", []))
-        encoded = json.dumps(rules, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        synced = getattr(self.pricing, "synced_catalog", None)
+        encoded = json.dumps({"rules": rules, "synced": synced}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _rates_equal(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+        for field in ("input", "cached_input", "cache_write", "output"):
+            try:
+                if abs(float(a.get(field, 0.0)) - float(b.get(field, 0.0))) > 1e-8:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
+    def _local_unpriced_models(self) -> set[str]:
+        with self._lock:
+            rows = self._connection.execute(
+                """SELECT DISTINCT c.model
+                   FROM history_requests hr
+                   JOIN history_snapshots s ON s.id = hr.snapshot_id
+                   JOIN history_contexts c ON c.id = s.context_id
+                   WHERE s.pricing_status = 'unpriced'"""
+            ).fetchall()
+        models: set[str] = set()
+        for row in rows:
+            raw = str(row[0] or "").strip()
+            if not raw:
+                continue
+            canon = canonical_model(raw)
+            if canon and canon != "unknown":
+                models.add(canon)
+        return models
+
+    def pricing_sync_preview(
+        self,
+        source: str = "models.dev",
+        *,
+        overwrite_builtin: bool = False,
+        fetcher: Any = None,
+    ) -> Dict[str, Any]:
+        """Fetch an online pricing catalog and compute a diff preview without mutating DB."""
+        if not isinstance(overwrite_builtin, bool):
+            raise ValueError("overwrite_builtin 必须为布尔值")
+        remote = fetch_remote_catalog(source, fetcher=fetcher)
+        fetched_models: Dict[str, Dict[str, Any]] = remote["models"]
+        builtin = builtin_reference_models()
+        with self._lock:
+            custom_rules = self._stored_pricing_rules()
+            current_synced = self._stored_synced_pricing()
+            local_unpriced = self._local_unpriced_models()
+        current_synced_models = current_synced["models"] if current_synced else {}
+        current_overwrite = bool(current_synced.get("overwrite_builtin", False)) if current_synced else False
+        custom_models = {canonical_model(rule["model"]) for rule in custom_rules}
+
+        to_store: Dict[str, Dict[str, Any]] = {}
+        matched_unpriced_list: List[Dict[str, Any]] = []
+        changes: List[Dict[str, Any]] = []
+        counts = {
+            "added": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "matched_unpriced": 0,
+            "overridden_by_custom": 0,
+            "builtin_skipped": 0,
+        }
+
+        for model_id, entry in fetched_models.items():
+            in_builtin = model_id in builtin
+            has_custom = model_id in custom_models
+            is_local_unpriced = model_id in local_unpriced
+
+            if in_builtin and not overwrite_builtin:
+                base_ref = builtin[model_id]
+                if not self._rates_equal(base_ref, entry):
+                    counts["builtin_skipped"] += 1
+                    changes.append({
+                        "kind": "builtin_skipped",
+                        "model": model_id,
+                        "display_name": entry.get("display_name") or model_id,
+                        "provider": entry.get("provider") or "*",
+                        "old": {k: base_ref[k] for k in ("input", "cached_input", "cache_write", "output")},
+                        "new": {k: entry[k] for k in ("input", "cached_input", "cache_write", "output")},
+                        "local_unpriced": False,
+                        "custom_protected": has_custom,
+                    })
+                else:
+                    counts["unchanged"] += 1
+                continue
+
+            to_store[model_id] = entry
+            if is_local_unpriced:
+                counts["matched_unpriced"] += 1
+                matched_unpriced_list.append({
+                    "model": model_id,
+                    "display_name": entry.get("display_name") or model_id,
+                    "provider": entry.get("provider") or "*",
+                    "input": entry["input"],
+                    "cached_input": entry["cached_input"],
+                    "cache_write": entry["cache_write"],
+                    "output": entry["output"],
+                    "custom_protected": has_custom,
+                })
+
+            if has_custom:
+                counts["overridden_by_custom"] += 1
+
+            # Determine active baseline reference rate before this sync.
+            if in_builtin and not current_overwrite:
+                baseline = builtin[model_id]
+            elif model_id in current_synced_models:
+                baseline = current_synced_models[model_id]
+            elif in_builtin:
+                baseline = builtin[model_id]
+            else:
+                baseline = None
+
+            if baseline is None:
+                counts["added"] += 1
+                changes.append({
+                    "kind": "overridden" if has_custom else "added",
+                    "model": model_id,
+                    "display_name": entry.get("display_name") or model_id,
+                    "provider": entry.get("provider") or "*",
+                    "old": None,
+                    "new": {k: entry[k] for k in ("input", "cached_input", "cache_write", "output")},
+                    "local_unpriced": is_local_unpriced,
+                    "custom_protected": has_custom,
+                })
+            elif not self._rates_equal(baseline, entry):
+                counts["updated"] += 1
+                changes.append({
+                    "kind": "overridden" if has_custom else "updated",
+                    "model": model_id,
+                    "display_name": entry.get("display_name") or model_id,
+                    "provider": entry.get("provider") or "*",
+                    "old": {k: baseline[k] for k in ("input", "cached_input", "cache_write", "output")},
+                    "new": {k: entry[k] for k in ("input", "cached_input", "cache_write", "output")},
+                    "local_unpriced": is_local_unpriced,
+                    "custom_protected": has_custom,
+                })
+            else:
+                counts["unchanged"] += 1
+
+        kind_order = {"updated": 1, "overridden": 2, "added": 3, "builtin_skipped": 4}
+        changes.sort(key=lambda item: (0 if item["local_unpriced"] else 1, kind_order.get(item["kind"], 9), item["model"]))
+
+        token = secrets.token_hex(16)
+        now_ts = time.monotonic()
+        stored_catalog = {
+            "source": remote["source"],
+            "source_url": remote["source_url"],
+            "synced_at": remote["fetched_at"],
+            "overwrite_builtin": overwrite_builtin,
+            "models": to_store,
+        }
+        with self._lock:
+            expired = [k for k, v in self._pricing_sync_previews.items() if now_ts - v["created_mono"] > 900]
+            for k in expired:
+                self._pricing_sync_previews.pop(k, None)
+            while len(self._pricing_sync_previews) >= 8:
+                oldest = min(self._pricing_sync_previews, key=lambda k: self._pricing_sync_previews[k]["created_mono"])
+                self._pricing_sync_previews.pop(oldest, None)
+            self._pricing_sync_previews[token] = {
+                "created_mono": now_ts,
+                "catalog": stored_catalog,
+                "summary": dict(counts),
+            }
+
+        return {
+            "preview_token": token,
+            "source": remote["source"],
+            "source_url": remote["source_url"],
+            "fetched_at": remote["fetched_at"],
+            "fetched_count": len(fetched_models),
+            "stored_count": len(to_store),
+            "overwrite_builtin": overwrite_builtin,
+            "summary": counts,
+            "matched_unpriced_models": matched_unpriced_list[:50],
+            "changes": changes[:120],
+            "changes_total": len(changes),
+        }
+
+    def pricing_sync_apply(self, preview_token: str) -> Dict[str, Any]:
+        """Persist a previously previewed online pricing catalog into history_meta."""
+        if not isinstance(preview_token, str) or not preview_token.strip():
+            raise ValueError("缺少预览令牌，请先拉取并预览参考价")
+        with self._lock:
+            preview = self._pricing_sync_previews.pop(preview_token, None)
+            if preview is None or time.monotonic() - preview["created_mono"] > 900:
+                raise ValueError("预览已过期，请重新拉取参考价")
+            catalog = validate_synced_catalog(preview["catalog"])
+            if catalog is None:
+                raise ValueError("预览数据无效，无法保存")
+            encoded = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+            self._connection.execute(
+                "INSERT OR REPLACE INTO history_meta(key,value) VALUES ('synced_pricing_catalog',?)",
+                (encoded,),
+            )
+            self._connection.commit()
+            self.pricing = PricingCatalog(rules=self._stored_pricing_rules(), synced_catalog=catalog)
+        with self._query_lock:
+            self._dashboard_cache.clear()
+        settings = self.pricing_settings()
+        settings["applied"] = {
+            "source": catalog["source"],
+            "synced_at": catalog["synced_at"],
+            "model_count": len(catalog["models"]),
+            "overwrite_builtin": bool(catalog.get("overwrite_builtin", False)),
+            "summary": preview["summary"],
+        }
+        return settings
+
+    def pricing_sync_clear(self) -> Dict[str, Any]:
+        """Remove synced online reference pricing and fall back to built-in catalog."""
+        with self._lock:
+            self._connection.execute("DELETE FROM history_meta WHERE key='synced_pricing_catalog'")
+            self._connection.commit()
+            self._pricing_sync_previews.clear()
+            self.pricing = PricingCatalog(rules=self._stored_pricing_rules(), synced_catalog=None)
+        with self._query_lock:
+            self._dashboard_cache.clear()
+        return self.pricing_settings()
 
     @staticmethod
     def _reprice_data_hash(rows: Sequence[Any]) -> str:
@@ -6275,6 +6539,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 service.notify_change()
                 self._write_json(result)
                 return
+            if route == "/api/pricing/sync/preview":
+                allowed = {"source", "overwrite_builtin"}
+                if set(body).difference(allowed):
+                    self._write_json({"error": "invalid_sync_request"}, HTTPStatus.BAD_REQUEST)
+                    return
+                source = body.get("source", "models.dev")
+                overwrite_builtin = body.get("overwrite_builtin", False)
+                if not isinstance(source, str) or not isinstance(overwrite_builtin, bool):
+                    self._write_json({"error": "invalid_sync_request"}, HTTPStatus.BAD_REQUEST)
+                    return
+                result = service.database.pricing_sync_preview(source, overwrite_builtin=overwrite_builtin)
+                self._write_json(result)
+                return
+            if route == "/api/pricing/sync/apply":
+                if set(body) != {"preview_token"}:
+                    self._write_json({"error": "invalid_sync_preview"}, HTTPStatus.BAD_REQUEST)
+                    return
+                result = service.database.pricing_sync_apply(body["preview_token"])
+                service.notify_change()
+                self._write_json(result)
+                return
+            if route == "/api/pricing/sync/clear":
+                if body:
+                    self._write_json({"error": "invalid_body"}, HTTPStatus.BAD_REQUEST)
+                    return
+                result = service.database.pricing_sync_clear()
+                service.notify_change()
+                self._write_json(result)
+                return
             if route == "/api/reprice/preview":
                 allowed = {"days", "provider", "workspace", "model", "start_date", "end_date", "source_kind", "only_unpriced"}
                 if set(body).difference(allowed):
@@ -6306,15 +6599,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._write_json({"health": service.health(), "scan": result.as_dict()})
                 return
             self._write_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
-        except ValueError:
+        except ValueError as error:
             if route == "/api/reprice":
                 self._write_json({"error": "preview_invalid_or_stale"}, HTTPStatus.CONFLICT)
+            elif route == "/api/pricing/sync/apply":
+                self._write_json({"error": "sync_preview_invalid_or_stale", "message": str(error)}, HTTPStatus.CONFLICT)
+            elif route == "/api/pricing/sync/preview":
+                self._write_json({"error": "sync_preview_invalid", "message": str(error)}, HTTPStatus.BAD_REQUEST)
             elif route == "/api/pricing":
                 self._write_json({"error": "invalid_pricing_rules"}, HTTPStatus.BAD_REQUEST)
             elif route == "/api/scan/options":
                 self._write_json({"error": "invalid_scan_options"}, HTTPStatus.BAD_REQUEST)
             else:
                 self._write_json({"error": "invalid_request"}, HTTPStatus.BAD_REQUEST)
+        except RuntimeError as error:
+            if route == "/api/pricing/sync/preview":
+                self._write_json({"error": "sync_fetch_failed", "message": str(error)}, HTTPStatus.BAD_GATEWAY)
+            else:
+                self._write_json({"error": "operation_failed"}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except Exception:
             self._write_json({"error": "operation_failed"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 

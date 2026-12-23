@@ -291,6 +291,7 @@
     duration_below_1000ms: '估算耗时不足 1 秒'
   };
   const requestTimingSourceLabels = {
+    antigravity_tool_cycle: '相邻模型响应之间的完整工具周期',
     antigravity_generation_ms: '日志记录的生成耗时', antigravity_duration_ms: '日志记录的请求耗时',
     antigravity_completed_at: '请求开始至完成',
     token_usage_record: '日志用量记录与 Token 快照匹配',
@@ -300,6 +301,7 @@
 
   function requestSpeedInfo(row) {
     if (row.source_kind === 'hermes') return { text: '不适用', title: 'Hermes 聚合用量未提供单次请求边界。', reason: 'Hermes 聚合用量未提供单次请求边界。' };
+    const cycle = get(row, 'request_timing_source') === 'antigravity_tool_cycle';
     const measured = get(row, 'request_timing_source') === 'antigravity_generation_ms';
     const durationRaw = get(row, 'request_duration_estimate_ms');
     const rateRaw = get(row, 'request_output_tokens_per_second_estimate');
@@ -316,9 +318,9 @@
             : duration < 1000 ? requestSpeedExclusionLabels.duration_below_1000ms
               : '日志未提供可用的请求速度估算';
     return {
-      text: valid ? `${measured ? '' : '≈ '}${rate.toFixed(1)} tok/s` : '—',
+      text: valid ? `${cycle ? '吞吐 ≈ ' : measured ? '' : '≈ '}${rate.toFixed(1)} tok/s` : '—',
       reason: valid ? '' : missingReason,
-      title: valid ? (measured ? "输出 Token ÷ 日志记录的生成耗时（秒）" : requestSpeedNote) : `${missingReason}。${requestSpeedNote}`
+      title: valid ? (cycle ? '输出 Token ÷ 相邻模型响应间隔，含工具执行与等待时间，不代表模型生成速度。' : measured ? "输出 Token ÷ 日志记录的生成耗时（秒）" : requestSpeedNote) : `${missingReason}。${requestSpeedNote}`
     };
   }
 
@@ -795,10 +797,10 @@
       ['缓存写入 Token', cacheStateText(request, 'cache_write_available', ['cache_write_tokens', 'cache_write_input_tokens', 'cache_write'])],
       ['输出 Token', number(get(request, 'output_tokens', 'output'))], ['Reasoning Token', number(get(request, 'reasoning_output_tokens', 'reasoning_tokens', 'reasoning'))],
       ['总 Token', number(get(request, 'total_tokens', 'total'))], [`费用（当前显示：${currentCostLabel()}）`, costText(currentCost)],
-      ['单次请求速度', speed.text],
+      [timingSource === 'antigravity_tool_cycle' ? '整体吞吐' : '单次请求速度', speed.text],
       timingSource === 'antigravity_generation_ms'
         ? ['生成耗时', duration == null ? '—' : `${(numeric(duration) / 1000).toFixed(3)} 秒`]
-        : ['请求估算耗时（含首字等待）', duration == null ? '—' : `≈ ${(numeric(duration) / 1000).toFixed(3)} 秒`],
+        : [timingSource === 'antigravity_tool_cycle' ? '响应间隔（含工具执行）' : '请求估算耗时（含首字等待）', duration == null ? '—' : `≈ ${(numeric(duration) / 1000).toFixed(3)} 秒`],
       ['请求计时来源', timingSource ? requestTimingSourceLabels[timingSource] || timingSource : '—'],
       ['请求速度说明', speed.reason ? requestSpeedNote : speed.title],
       ['请求速度缺失原因', speed.reason || undefined],

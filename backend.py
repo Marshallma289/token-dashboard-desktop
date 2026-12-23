@@ -52,7 +52,7 @@ APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = local_data_dir() / "usage.sqlite3"
 DEFAULT_PROVIDER_CONFIG = APP_DIR / "providers.json"
 PARSER_SCHEMA_VERSION = 8
-ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 3
+ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 4
 DEFAULT_SCAN_INTERVAL_SECONDS = 60.0
 APP_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
 VALID_SOURCE_KINDS = ("codex", "hermes", "antigravity")

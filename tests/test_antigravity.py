@@ -35,6 +35,28 @@ class AntigravitySourceTests(unittest.TestCase):
         self.codex_empty = self.root / "codex_empty"
         self.codex_empty.mkdir(parents=True)
 
+    def test_complete_tool_cycle_only(self):
+        events = [dict(step_index=i, source="MODEL", status="DONE",
+                       type="GENERIC" if i in (1, 2) else "PLANNER_RESPONSE",
+                       created_at=f"2026-12-23T04:03:{second:02d}Z")
+                  for i, second in enumerate((0, 6, 40, 58))]
+        events[0].update(output_tokens=19965, tool_calls=[{}, {}])
+
+        def parse(items):
+            path = _write_transcript(self.brain, "cycle", items)
+            return antigravity_source.parse_transcript(path, "cycle")[0][0]
+
+        row = parse(events)
+        self.assertEqual(row["request_timing_source"], "antigravity_tool_cycle")
+        self.assertEqual(row["request_duration_estimate_ms"], 58000)
+        self.assertAlmostEqual(row["request_output_tokens_per_second_estimate"], 19965/58, places=5)
+        for patch in (dict(source="USER_EXPLICIT"), dict(status="ERROR"), dict(step_index=4),
+                      dict(created_at="2026-12-23T04:03:01Z"), dict(type="USER_INPUT")):
+            self.assertIsNone(parse(events[:2]+[dict(events[2], **patch), events[3]])["request_timing_source"])
+        self.assertIsNone(parse(events[:-1])["request_timing_source"])
+        events[0]["duration_ms"] = 5000
+        self.assertEqual(parse(events)["request_timing_source"], "antigravity_duration_ms")
+
     def test_explicit_speed_boundaries(self):
         base = dict(type="PLANNER_RESPONSE", source="MODEL", output_tokens=600,
                     created_at="2026-12-16T10:00:02Z", tool_calls=[{}, {}])

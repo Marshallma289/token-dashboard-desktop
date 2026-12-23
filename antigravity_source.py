@@ -344,6 +344,33 @@ def _is_compaction_entry(obj: Dict[str, Any]) -> bool:
     return False
 
 
+def _tool_cycle_ms(entries, idx, tz):
+    """Only infer a complete, uninterrupted model -> tools -> model cycle."""
+    start = entries[idx][1]
+    calls = start.get('tool_calls')
+    if not isinstance(calls, list) or not calls or not isinstance(start.get('step_index'), int):
+        return None
+    last = idx + len(calls) + 1
+    if last >= len(entries):
+        return None
+    first = previous = None
+    for pos in range(idx, last + 1):
+        line, event = entries[pos]
+        expected = 'PLANNER_RESPONSE' if pos in (idx, last) else 'GENERIC'
+        if (event.get('source') != 'MODEL' or event.get('type') != expected
+                or event.get('status') != 'DONE'
+                or event.get('step_index') != start['step_index'] + pos - idx
+                or line != entries[idx][0] + pos - idx):
+            return None
+        stamp = _parse_datetime(event.get('created_at'), tz)
+        if stamp is None or (previous is not None and stamp < previous):
+            return None
+        first = first or stamp
+        previous = stamp
+    elapsed = (previous - first).total_seconds() * 1000
+    return elapsed if 0 < elapsed <= 3_600_000 else None
+
+
 def parse_transcript(
     path: Path,
     conversation_id: str,
@@ -486,6 +513,11 @@ def parse_transcript(
                 if 0 < diff <= 3_600_000:
                     duration_ms = diff
                     timing_source = 'antigravity_completed_at'
+        if duration_ms is None and all(obj.get(k) is None for k in
+                                       ('generation_duration_ms', 'duration_ms', 'completed_at')):
+            duration_ms = _tool_cycle_ms(entries, idx, tz)
+            if duration_ms is not None:
+                timing_source = 'antigravity_tool_cycle'
         req_speed: Optional[float] = None
         req_excl: Optional[str] = None
         if duration_ms is None:

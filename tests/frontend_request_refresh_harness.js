@@ -332,7 +332,7 @@ async function testRequestSpeedAndDetails() {
   const cycle = api.requestSpeedInfo({ ...valid, request_timing_source: 'antigravity_tool_cycle' });
   assert.equal(cycle.text, '200.0 tok/s');
   assert.match(cycle.title, /工具执行/);
-  assert.equal(api.requestSpeedInfo(valid).text, '≈ 200.0 tok/s');
+  assert.equal(api.requestSpeedInfo(valid).text, '200.0 tok/s');
   assert.match(api.requestSpeedInfo(valid).title, /包含首字等待/);
   assert.equal(api.requestSpeedInfo({ ...valid, output_tokens: 199 }).text, '—');
   assert.equal(api.requestSpeedInfo({ ...valid, request_duration_estimate_ms: 999 }).text, '—');

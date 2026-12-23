@@ -507,7 +507,7 @@
 
   function formatSpeed(row) {
     const rate = speedRate(row);
-    return rate == null || !Number.isFinite(rate) ? '—' : `${rate.toFixed(1)} token/s`;
+    return rate == null || !Number.isFinite(rate) ? '—' : `${rate.toFixed(1)} tok/s`;
   }
 
   function normalizeFilters(rawFilters, source) {

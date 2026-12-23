@@ -318,7 +318,7 @@
             : duration < 1000 ? requestSpeedExclusionLabels.duration_below_1000ms
               : '日志未提供可用的请求速度估算';
     return {
-      text: valid ? `${cycle || measured ? '' : '≈ '}${rate.toFixed(1)} tok/s` : '—',
+      text: valid ? `${rate.toFixed(1)} tok/s` : '—',
       reason: valid ? '' : missingReason,
       title: valid ? (cycle ? '输出 Token ÷ 相邻模型响应间隔，含工具执行与等待时间，不代表模型生成速度。' : measured ? "输出 Token ÷ 日志记录的生成耗时（秒）" : requestSpeedNote) : `${missingReason}。${requestSpeedNote}`
     };

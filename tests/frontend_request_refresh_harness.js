@@ -327,6 +327,8 @@ async function testRequestSpeedAndDetails() {
   const env = analyticsEnvironment(), api = env.api;
   const valid = row('estimate', { request_duration_estimate_ms: 2000,
     request_output_tokens_per_second_estimate: 200, request_timing_source: 'token_usage_record' });
+  assert.equal(api.requestSpeedInfo({ ...valid, request_timing_source: 'antigravity_generation_ms' }).text, '200.0 tok/s');
+  assert.equal(api.requestSpeedInfo({ ...valid, request_speed_exclusion_reason: 'missing_end_timestamp' }).text, '—');
   assert.equal(api.requestSpeedInfo(valid).text, '≈ 200.0 tok/s');
   assert.match(api.requestSpeedInfo(valid).title, /包含首字等待/);
   assert.equal(api.requestSpeedInfo({ ...valid, output_tokens: 199 }).text, '—');

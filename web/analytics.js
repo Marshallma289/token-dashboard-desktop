@@ -796,7 +796,9 @@
       ['输出 Token', number(get(request, 'output_tokens', 'output'))], ['Reasoning Token', number(get(request, 'reasoning_output_tokens', 'reasoning_tokens', 'reasoning'))],
       ['总 Token', number(get(request, 'total_tokens', 'total'))], [`费用（当前显示：${currentCostLabel()}）`, costText(currentCost)],
       ['单次请求速度', speed.text],
-      ['请求估算耗时（含首字等待）', duration === undefined ? '—' : `≈ ${(numeric(duration) / 1000).toFixed(3)} 秒`],
+      timingSource === 'antigravity_generation_ms'
+        ? ['生成耗时', duration == null ? '—' : `${(numeric(duration) / 1000).toFixed(3)} 秒`]
+        : ['请求估算耗时（含首字等待）', duration == null ? '—' : `≈ ${(numeric(duration) / 1000).toFixed(3)} 秒`],
       ['请求计时来源', timingSource ? requestTimingSourceLabels[timingSource] || timingSource : '—'],
       ['请求速度说明', speed.reason ? requestSpeedNote : speed.title],
       ['请求速度缺失原因', speed.reason || undefined],

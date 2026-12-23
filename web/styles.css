@@ -1272,6 +1272,12 @@ body[data-theme="dark"] .data-days-input { color: var(--text); background: var(-
 .pricing-sync-tag.is-unpriced { color: var(--accent-strong); border-color: var(--accent); background: var(--accent-soft); }
 .pricing-sync-tag.is-protected { color: var(--green, #15803d); border-color: color-mix(in srgb, var(--green, #15803d) 40%, var(--border)); }
 .desktop-behavior-options { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 8px; }
+/* Lower Chromium GPU compositor memory by avoiding large persistent live blur layers */
+body::after { display: none; }
+.topbar, .overview-heading, .control-panel, .panel, .kpi-card, .connection-badge, .workspace-top {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
 .analytics-status { min-height: 0; margin: 8px 0 0; color: var(--text-soft); font-size: 11px; overflow-wrap: anywhere; }
 .analytics-status:empty { display: none; }
 .analytics-status.is-error { color: var(--red); }
@@ -1537,6 +1543,8 @@ body[data-theme="dark"] .layout-module-controls button, body[data-theme="dark"] 
   .layout-module-controls .layout-drag-handle { min-width: 32px; min-height: 32px; }
   body[data-layout-editing="true"] .layout-kpis { padding-right: 11px; padding-left: 11px; }
 }
+.desktop-memory-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.desktop-memory-row .data-settings-note { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .layout-module, .layout-module *, .layout-edit-button { transition: none !important; }

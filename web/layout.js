@@ -281,6 +281,11 @@
     if (!skillsOpen) saveState();
     if (skillsOpen && window.DashboardSkills) window.DashboardSkills.open();
     if (previousView !== activeView && !skillsOpen) requestVisibleCharts();
+    if (typeof CustomEvent === 'function' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('codex-dashboard:view-change', {
+        detail: { view: activeView, subview: subviewTabs[activeView] ? state[activeView] : null, previousView }
+      }));
+    }
   }
   function requestVisibleCharts() {
     if (resizeQueued) return;

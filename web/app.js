@@ -723,7 +723,10 @@
   function startHealthPolling() {
     if (state.healthTimer) window.clearInterval(state.healthTimer);
     fetchHealth();
-    state.healthTimer = window.setInterval(fetchHealth, HEALTH_REFRESH_MS);
+    state.healthTimer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      fetchHealth();
+    }, HEALTH_REFRESH_MS);
   }
 
   function showError(message) {
@@ -1159,11 +1162,17 @@
     renderFilterOptions(data);
     updateRangeDescription(data);
     renderKpis(data);
-    renderWorkspace(data);
-    renderActivity(data);
-    renderRequestDistribution(data);
-    renderModelUsage(data);
-    renderDailyTable(data);
+    const trendsView = $('#view-trends');
+    if (trendsView && !trendsView.hidden) {
+      renderWorkspace(data);
+      renderActivity(data);
+      renderRequestDistribution(data);
+      renderModelUsage(data);
+    }
+    const usageView = $('#view-usage');
+    if (usageView && !usageView.hidden) {
+      renderDailyTable(data);
+    }
     const models = summarizeRows(rowsForView(data.dailyModelUsage));
     const total = models.reduce((sum, row) => sum + row.total, 0);
     $('#modelTotals').innerHTML = models.length ? models.map(row => {
@@ -1347,6 +1356,10 @@
               || state.refreshTimer)) return;
       state.latestEventVersion = version;
     }
+    if (document.visibilityState === 'hidden') {
+      state.pendingHiddenRefresh = true;
+      return;
+    }
     // A manual scan fetches once after it finishes. Its own SSE notification
     // does not need to start a second scan or race that fetch.
     if (state.manualRefreshPromise) return;
@@ -1354,12 +1367,19 @@
     clearTimeout(state.refreshTimer);
     state.refreshTimer = setTimeout(() => {
       state.refreshTimer = null;
+      if (document.visibilityState === 'hidden') {
+        state.pendingHiddenRefresh = true;
+        return;
+      }
       fetchDashboard({ silent: true, eventVersion: state.latestEventVersion });
     }, 150);
   }
 
   function pollDashboard() {
     if (document.visibilityState === 'hidden' || state.manualRefreshPromise || state.dashboardPromise || state.refreshTimer) return;
+    const wasHidden = state.pendingHiddenRefresh;
+    state.pendingHiddenRefresh = false;
+    if (wasHidden) fetchHealth();
     return fetchDashboard({ silent: true });
   }
 
@@ -1479,6 +1499,24 @@
         }
         window.dispatchEvent(new CustomEvent('codex-dashboard:resize-charts'));
       }, 130);
+    });
+    window.addEventListener('codex-dashboard:view-change', event => {
+      const detail = event.detail || {};
+      if (detail.previousView === 'trends' && detail.view !== 'trends') {
+        ['#workspaceChart', '#dailyTrendChart', '#hourlyHeatmap', '#requestChart', '#modelUsageChart'].forEach(sel => {
+          const el = $(sel);
+          if (el) el.innerHTML = '';
+        });
+      }
+      if (detail.view === 'trends' && state.data) {
+        renderWorkspace(state.data);
+        renderActivity(state.data);
+        renderRequestDistribution(state.data);
+        renderModelUsage(state.data);
+        enhanceChartTooltips();
+      } else if (detail.view === 'usage' && state.data) {
+        renderDailyTable(state.data);
+      }
     });
     window.addEventListener('codex-dashboard:set-cost-mode', event => setCostMode(event.detail && event.detail.mode));
     window.addEventListener('codex-dashboard:set-date-range', event => {

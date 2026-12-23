@@ -363,13 +363,17 @@
         <p class="data-settings-note">请勿选择应用安装目录；可直接与历史数据库共用同一数据目录。</p>
       </section>
       <section id="desktopBehaviorSection" class="data-settings-section data-settings-section-wide" aria-labelledby="desktopBehaviorTitle" hidden>
-        <div class="data-settings-section-heading"><div><h3 id="desktopBehaviorTitle">系统托盘与开机自启</h3></div></div>
-        <p class="data-settings-help">关闭窗口时可最小化到系统托盘，托盘悬停和菜单会实时显示今日 Token、今日预估费用与缓存命中率，点击可随时唤起主窗口。</p>
+        <div class="data-settings-section-heading"><div><h3 id="desktopBehaviorTitle">系统托盘、开机自启与内存</h3></div></div>
+        <p class="data-settings-help">关闭窗口时可最小化到系统托盘并自动挂起后台渲染以降低内存；单击托盘图标弹出实时用量悬浮面板（含今日/7天/30天/全部与趋势图），双击直接唤起主窗口。</p>
         <div class="desktop-behavior-options">
           <label class="data-settings-checkbox"><input id="minimizeToTrayCheckbox" type="checkbox"><span>关闭窗口时最小化到系统托盘</span></label>
           <label class="data-settings-checkbox"><input id="launchAtStartupCheckbox" type="checkbox"><span>开机自动启动（同时开启托盘时自动静默驻留）</span></label>
         </div>
-        <p id="desktopBehaviorNote" class="data-settings-note">修改后立即生效；退出应用请从托盘菜单选择“退出应用”。</p>
+        <div class="desktop-memory-row">
+          <span id="desktopMemoryStatus" class="data-settings-note">后端工作集内存：—</span>
+          <button id="trimMemoryButton" class="reset-button" type="button">立即释放内存</button>
+        </div>
+        <p id="desktopBehaviorNote" class="data-settings-note">修改后立即生效；退出应用请从托盘面板或菜单选择“退出”。</p>
       </section>
     </div>
     <p id="dataSettingsStatus" class="data-settings-status" role="status" aria-live="polite"></p>

@@ -16,6 +16,8 @@
   const minimizeToTrayCheckbox = $('#minimizeToTrayCheckbox');
   const launchAtStartupCheckbox = $('#launchAtStartupCheckbox');
   const desktopBehaviorNote = $('#desktopBehaviorNote');
+  const desktopMemoryStatus = $('#desktopMemoryStatus');
+  const trimMemoryButton = $('#trimMemoryButton');
   const daysInput = $('#cleanupDaysInput');
   const status = $('#dataSettingsStatus');
 
@@ -134,10 +136,58 @@
     }
     if (desktopBehaviorNote) {
       desktopBehaviorNote.textContent = desktop.minimize_to_tray
-        ? '系统托盘已启用：关闭窗口将最小化到托盘，退出应用请从托盘菜单选择“退出应用”。'
-        : '修改后立即生效；开启托盘后，点击托盘图标可随时唤起主窗口。';
+        ? '系统托盘已启用：单击托盘图标弹出实时用量悬浮面板，双击唤起主窗口；关闭窗口将自动隐藏并挂起渲染释放内存。'
+        : '修改后立即生效；开启托盘后，单击托盘图标可弹出实时用量面板，双击唤起主窗口。';
     }
     if (hasDesktopBehavior()) desktopSection.hidden = false;
+  }
+
+  function applyMemoryStats(memory) {
+    if (!desktopMemoryStatus) return;
+    if (!memory || typeof memory !== 'object') {
+      desktopMemoryStatus.textContent = '后端专用内存：—';
+      return;
+    }
+    const privMb = Number(memory.private_mb);
+    const wsMb = Number(memory.working_set_mb);
+    const cacheEntries = Number(memory.dashboard_cache_entries ?? 0);
+    const readers = Number(memory.total_readers ?? 0);
+    if (Number.isFinite(privMb) && privMb >= 0 && Number.isFinite(wsMb) && wsMb >= 0) {
+      desktopMemoryStatus.textContent = `后端专用内存：${privMb.toFixed(1)} MB（工作集 ${wsMb.toFixed(1)} MB · 缓存 ${cacheEntries} 项 · 读连接 ${readers} 个）`;
+    } else if (Number.isFinite(wsMb) && wsMb >= 0) {
+      desktopMemoryStatus.textContent = `后端工作集内存：${wsMb.toFixed(1)} MB（缓存 ${cacheEntries} 项 · 读连接 ${readers} 个）`;
+    } else {
+      desktopMemoryStatus.textContent = `后端缓存 ${cacheEntries} 项 · 读连接 ${readers} 个`;
+    }
+  }
+
+  async function trimMemoryNow() {
+    const api = bridge();
+    if (!api || typeof api.trim_memory !== 'function' || state.busy) return;
+    setBusy(true);
+    setStatus('正在整理缓存并释放内存…');
+    try {
+      const result = await api.trim_memory();
+      if (!result || !result.ok) {
+        setStatus(result && result.error ? String(result.error) : '内存释放失败。', true);
+        return;
+      }
+      if (result.after && typeof result.after === 'object') applyMemoryStats(result.after);
+      const beforeMb = Number(result.before && result.before.working_set_mb);
+      const afterMb = Number(result.after && result.after.working_set_mb);
+      if (Number.isFinite(beforeMb) && Number.isFinite(afterMb)) {
+        const saved = Math.max(0, beforeMb - afterMb);
+        setStatus(saved >= 0.5
+          ? `已释放内存 ${saved.toFixed(1)} MB（当前后端工作集 ${afterMb.toFixed(1)} MB）。`
+          : `缓存与空闲连接已整理（当前后端工作集 ${afterMb.toFixed(1)} MB）。`);
+      } else {
+        setStatus('后端缓存与空闲数据库连接已清理。');
+      }
+    } catch (error) {
+      setStatus(`释放内存失败。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function saveDesktopBehavior(changes) {
@@ -224,6 +274,7 @@
       applySettings(result.settings, { adoptCleanupDays: !state.cleanupDaysTouched });
       if (result.skills && typeof result.skills === 'object') applySkillsSettings(result.skills);
       if (result.desktop && typeof result.desktop === 'object') applyDesktopSettings(result.desktop);
+      if (result.memory && typeof result.memory === 'object') applyMemoryStats(result.memory);
       setStatus('');
     } catch (error) {
       setStatus(`无法读取数据设置；当前保存位置未更改。${messageOf(error, '') ? ` ${messageOf(error, '')}` : ''}`, true);
@@ -491,6 +542,11 @@
     if (launchAtStartupCheckbox) {
       launchAtStartupCheckbox.addEventListener('change', () => {
         void saveDesktopBehavior({ launch_at_startup: Boolean(launchAtStartupCheckbox.checked) });
+      });
+    }
+    if (trimMemoryButton) {
+      trimMemoryButton.addEventListener('click', () => {
+        void trimMemoryNow();
       });
     }
     $('#previewCleanupButton').addEventListener('click', previewCleanup);

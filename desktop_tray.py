@@ -1,23 +1,49 @@
-"""Native system tray and OS startup integration for Windows and macOS.
+"""Native system tray, floating usage popup panel, memory trimming, and OS startup integration.
 
-Uses the native GUI toolkits already loaded by pywebview (WinForms NotifyIcon
-on Windows, AppKit NSStatusBar on macOS) and Python stdlib (winreg / plistlib)
-so no additional third-party runtime dependencies are introduced.
+Uses the native GUI toolkits already loaded by pywebview (WinForms/GDI+ on Windows,
+AppKit NSStatusBar/NSPopover on macOS) and Python stdlib (winreg / plistlib / ctypes)
+so no additional third-party runtime dependencies or extra WebView processes are introduced.
 """
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import sys
 import threading
-from typing import Any, Callable, Dict, Mapping, Optional
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "CodexTokenDashboard"
 MACOS_LAUNCH_AGENT_LABEL = "local.codextokendashboard"
 WIN_NOTIFY_TOOLTIP_MAX = 63
+
+TRAY_PANEL_WIDTH = 356
+TRAY_PANEL_HEIGHT = 456
+TRAY_PANEL_MARGIN = 10
+TRAY_BLUR_CLICK_GRACE_SECONDS = 0.30
+
+TRAY_RANGES: Tuple[Tuple[str, str], ...] = (
+    ("today", "今日"),
+    ("7d", "7天"),
+    ("30d", "30天"),
+    ("all", "全部"),
+)
+TRAY_RANGE_TITLES: Dict[str, str] = {
+    "today": "今日趋势",
+    "7d": "近 7 天趋势",
+    "30d": "近 30 天趋势",
+    "all": "全部趋势",
+}
+TRAY_METRICS: Tuple[Tuple[str, str], ...] = (
+    ("tokens", "Token"),
+    ("requests", "请求"),
+    ("cost", "费用"),
+)
 
 
 def autostart_supported(platform_name: Optional[str] = None) -> bool:
@@ -187,6 +213,18 @@ def format_compact_tokens(value: Any) -> str:
     return str(num)
 
 
+def format_compact_count(value: Any) -> str:
+    try:
+        num = max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return "0"
+    if num >= 1_000_000:
+        return f"{num / 1_000_000:.1f}M"
+    if num >= 10_000:
+        return f"{num / 1_000:.1f}K"
+    return f"{num:,}"
+
+
 def format_tray_cost(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return "—"
@@ -211,6 +249,56 @@ def format_tray_cache_rate(value: Any) -> str:
     if not math.isfinite(num) or num < 0:
         return "—"
     return f"{num * 100:.1f}%"
+
+
+def format_tray_metric_value(metric: str, value: Any) -> str:
+    if metric == "cost":
+        return format_tray_cost(value)
+    if metric == "requests":
+        return f"{format_compact_count(value)} 次"
+    return format_compact_tokens(value)
+
+
+def compute_tray_popup_position(
+    cursor_x: int,
+    cursor_y: int,
+    work_left: int,
+    work_top: int,
+    work_width: int,
+    work_height: int,
+    panel_w: int = TRAY_PANEL_WIDTH,
+    panel_h: int = TRAY_PANEL_HEIGHT,
+    margin: int = TRAY_PANEL_MARGIN,
+) -> Tuple[int, int]:
+    """Compute a clamped popup top-left coordinate anchored cleanly near the tray icon."""
+    min_x = work_left + margin
+    max_x = max(min_x, work_left + work_width - panel_w - margin)
+    x = max(min_x, min(int(cursor_x - panel_w // 2), max_x))
+
+    min_y = work_top + margin
+    max_y = max(min_y, work_top + work_height - panel_h - margin)
+    work_mid_y = work_top + work_height // 2
+    if cursor_y >= work_mid_y:
+        # Bottom taskbar (most common on Windows): sit just above the taskbar / cursor.
+        preferred_y = min(cursor_y - panel_h - margin, max_y)
+        y = max(min_y, min(preferred_y, max_y))
+    else:
+        # Top taskbar / menu bar: sit just below the top edge.
+        preferred_y = max(cursor_y + margin, min_y)
+        y = max(min_y, min(preferred_y, max_y))
+    return int(x), int(y)
+
+
+def should_suppress_reopen_after_blur(
+    last_hide_mono: float,
+    now_mono: float,
+    grace_seconds: float = TRAY_BLUR_CLICK_GRACE_SECONDS,
+) -> bool:
+    """Prevent clicking the tray icon while popup is open from immediately re-opening it."""
+    if last_hide_mono <= 0.0:
+        return False
+    elapsed = now_mono - last_hide_mono
+    return 0.0 <= elapsed < grace_seconds
 
 
 def build_tray_summary_from_data(summary: Optional[Mapping[str, Any]], *, cost_mode: str = "after") -> Dict[str, str]:
@@ -252,8 +340,1192 @@ def build_tray_summary(database: Any, *, cost_mode: str = "after") -> Dict[str, 
     return build_tray_summary_from_data(summary, cost_mode=cost_mode)
 
 
+# ---------------------------------------------------------------------------
+# WebView2 & Process Memory Management Helpers
+# ---------------------------------------------------------------------------
+
+def _dispatch_winforms(window: Any, fn: Callable[[], None]) -> bool:
+    native = getattr(window, "native", None)
+    if native is None:
+        return False
+    try:
+        from System import Action
+
+        if getattr(native, "IsDisposed", False):
+            return False
+        if getattr(native, "InvokeRequired", False):
+            native.BeginInvoke(Action(fn))
+        else:
+            fn()
+        return True
+    except Exception:
+        return False
+
+
+def _dispatch_winforms_sync(
+    window: Any,
+    fn: Callable[[], Any],
+    *,
+    timeout: float = 5.0,
+) -> Tuple[bool, Any]:
+    """Execute fn on the WinForms UI thread and return (dispatched_and_finished, result)."""
+    native = getattr(window, "native", None)
+    if native is None:
+        return False, None
+    try:
+        from System import Action
+
+        if getattr(native, "IsDisposed", False):
+            return False, None
+        done = threading.Event()
+        box: List[Any] = [None]
+
+        def _run() -> None:
+            try:
+                box[0] = fn()
+            except Exception:
+                box[0] = False
+            finally:
+                done.set()
+
+        if getattr(native, "InvokeRequired", False):
+            native.BeginInvoke(Action(_run))
+            finished = done.wait(timeout)
+            return bool(finished), box[0] if finished else None
+        _run()
+        return True, box[0]
+    except Exception:
+        return False, None
+
+
+def _wait_for_pid_exit(pid: int, timeout_ms: int = 3000) -> None:
+    if sys.platform != "win32" or pid <= 0:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        # SYNCHRONIZE = 0x00100000
+        handle = kernel32.OpenProcess(0x00100000, 0, int(pid))
+        if handle:
+            try:
+                kernel32.WaitForSingleObject(handle, int(timeout_ms))
+            finally:
+                kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def cleanup_hibernated_webview_data(window: Any) -> bool:
+    """Safely remove a private-mode WebView2 user_data_folder after hibernate/exit."""
+    form = getattr(window, "native", None)
+    if form is None:
+        return False
+    cache_dir = getattr(form, "_codex_hibernated_cache_dir", None)
+    browser_pid = getattr(form, "_codex_hibernated_browser_pid", None)
+    owns_dir = bool(getattr(form, "_codex_hibernated_private_mode", False))
+    hibernated = bool(getattr(form, "_codex_hibernated", False))
+    if not cache_dir or not owns_dir or not hibernated:
+        return False
+    try:
+        pid_int = int(browser_pid) if browser_pid is not None else 0
+    except (TypeError, ValueError):
+        pid_int = 0
+    if pid_int > 0:
+        _wait_for_pid_exit(pid_int, timeout_ms=3000)
+    target = Path(str(cache_dir))
+    # Keep ownership and PID for the shutdown fallback if WebView2 still holds files.
+    for attempt in range(6):
+        try:
+            shutil.rmtree(target)
+            break
+        except FileNotFoundError:
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                break
+            except OSError:
+                pass
+        except OSError:
+            pass
+        if attempt < 5:
+            time.sleep(0.2)
+    else:
+        return False
+
+    form._codex_hibernated_cache_dir = None
+    form._codex_hibernated_browser_pid = None
+    form._codex_hibernated_private_mode = False
+    return True
+
+
+def _find_core_webview2(window: Any) -> Any:
+    """Locate CoreWebView2 on a pywebview Windows BrowserForm without failing."""
+    native = getattr(window, "native", None)
+    if native is None or getattr(native, "IsDisposed", False):
+        return None
+    # Direct path on pywebview EdgeChrome
+    browser = getattr(native, "browser", None)
+    if browser is not None:
+        wv = getattr(browser, "webview", None)
+        core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+        if core is not None:
+            return core
+    # Fallback: walk WinForms Controls hierarchy
+    try:
+        controls = getattr(native, "Controls", None)
+        if controls is not None:
+            for ctrl in controls:
+                core = getattr(ctrl, "CoreWebView2", None)
+                if core is not None:
+                    return core
+                sub = getattr(ctrl, "Controls", None)
+                if sub is not None:
+                    for child in sub:
+                        core = getattr(child, "CoreWebView2", None)
+                        if core is not None:
+                            return core
+    except Exception:
+        pass
+    return None
+
+
+def set_webview_memory_low(window: Any, low: bool) -> bool:
+    """Hint WebView2 to enter or exit Low MemoryUsageTargetLevel on Windows."""
+    if sys.platform != "win32" or window is None:
+        return False
+
+    def _apply() -> None:
+        core = _find_core_webview2(window)
+        if core is None:
+            return
+        try:
+            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
+
+            target = (
+                CoreWebView2MemoryUsageTargetLevel.Low
+                if low
+                else CoreWebView2MemoryUsageTargetLevel.Normal
+            )
+            if getattr(core, "MemoryUsageTargetLevel", None) != target:
+                core.MemoryUsageTargetLevel = target
+        except Exception:
+            pass
+
+    return _dispatch_winforms(window, _apply)
+
+
+def suspend_webview(window: Any) -> bool:
+    """Suspend WebView2 renderer when window is hidden to tray to drop GPU/JS RAM."""
+    if sys.platform != "win32" or window is None:
+        return False
+
+    def _apply() -> None:
+        core = _find_core_webview2(window)
+        if core is None:
+            return
+        try:
+            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
+
+            core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low
+        except Exception:
+            pass
+        try:
+            if not getattr(core, "IsSuspended", False):
+                core.TrySuspendAsync()
+        except Exception:
+            pass
+
+    return _dispatch_winforms(window, _apply)
+
+
+def resume_webview(window: Any) -> bool:
+    """Resume WebView2 renderer and restore normal memory target when showing window."""
+    if sys.platform != "win32" or window is None:
+        return False
+
+    def _apply() -> None:
+        core = _find_core_webview2(window)
+        if core is None:
+            return
+        try:
+            core.Resume()
+        except Exception:
+            pass
+        try:
+            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
+
+            core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal
+        except Exception:
+            pass
+
+    return _dispatch_winforms(window, _apply)
+
+
+def _trim_descendant_working_sets(root_pid: Optional[int] = None) -> int:
+    """Trim OS working set pages for every descendant process (e.g. msedgewebview2.exe)."""
+    if sys.platform != "win32":
+        return 0
+    target_root = os.getpid() if root_pid is None else int(root_pid)
+    trimmed = 0
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Process32FirstW.restype = ctypes.c_int
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Process32NextW.restype = ctypes.c_int
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        kernel32.SetProcessWorkingSetSize.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        hsnap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not hsnap or hsnap == ctypes.c_void_p(-1).value:
+            return 0
+        parents: Dict[int, int] = {}
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if kernel32.Process32FirstW(hsnap, ctypes.byref(entry)):
+                while True:
+                    parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                    if not kernel32.Process32NextW(hsnap, ctypes.byref(entry)):
+                        break
+        finally:
+            kernel32.CloseHandle(hsnap)
+
+        tree = {target_root}
+        changed = True
+        while changed:
+            changed = False
+            for pid, ppid in parents.items():
+                if ppid in tree and pid not in tree:
+                    tree.add(pid)
+                    changed = True
+
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_QUERY_INFORMATION (0x0400)
+        for pid in tree:
+            if pid == target_root:
+                continue
+            handle = kernel32.OpenProcess(0x0100 | 0x0400, 0, pid)
+            if handle:
+                try:
+                    if kernel32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)):
+                        trimmed += 1
+                finally:
+                    kernel32.CloseHandle(handle)
+    except Exception:
+        return trimmed
+    return trimmed
+
+
+def hibernate_webview(
+    window: Any,
+    *,
+    should_proceed: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """Dispose the Windows EdgeChrome WebView2 control when hidden to tray to free all child processes.
+
+    Runs synchronously on the UI thread (with a bounded timeout) and re-checks
+    ``should_proceed`` on the UI thread right before disposal to eliminate races
+    with rapid wake/show calls.
+    """
+    if sys.platform != "win32" or window is None:
+        return False
+    form = getattr(window, "native", None)
+    if form is None or getattr(form, "IsDisposed", False):
+        return False
+    if should_proceed is not None and not should_proceed():
+        return False
+    if getattr(form, "_codex_hibernated", False):
+        return True
+    browser = getattr(form, "browser", None)
+    wv = getattr(browser, "webview", None) if browser is not None else None
+    cache_dir = getattr(browser, "user_data_folder", None) if browser is not None else None
+    if wv is None or not cache_dir:
+        return False
+
+    def _dispose() -> bool:
+        try:
+            # Re-check on the UI thread right before disposing to prevent blank-window wake race.
+            if should_proceed is not None and not should_proceed():
+                return False
+            if getattr(form, "IsDisposed", False):
+                return False
+            if getattr(form, "_codex_hibernated", False):
+                return True
+            cur_browser = getattr(form, "browser", None)
+            cur_wv = getattr(cur_browser, "webview", None) if cur_browser is not None else None
+            cur_cache = getattr(cur_browser, "user_data_folder", None) if cur_browser is not None else None
+            if cur_wv is None or not cur_cache:
+                return False
+
+            browser_pid: Optional[int] = None
+            core = getattr(cur_wv, "CoreWebView2", None)
+            if core is not None:
+                try:
+                    browser_pid = int(core.BrowserProcessId)
+                except Exception:
+                    browser_pid = None
+                try:
+                    core.Stop()
+                except Exception:
+                    pass
+
+            private_mode = False
+            try:
+                import webview as _webview
+
+                private_mode = bool(getattr(_webview, "_state", {}).get("private_mode", False))
+            except Exception:
+                private_mode = False
+
+            form._codex_hibernated_cache_dir = cur_cache
+            form._codex_hibernated_browser_pid = browser_pid
+            form._codex_hibernated_private_mode = private_mode
+            form._codex_hibernated = True
+
+            # Replace pywebview's clear_user_data() so exiting while hibernated waits for the
+            # saved BrowserProcessId and removes the owned temp directory without hitting None.
+            try:
+                cur_browser.clear_user_data = lambda: cleanup_hibernated_webview_data(window)
+            except Exception:
+                pass
+
+            form.Controls.Remove(cur_wv)
+            try:
+                cur_wv.Dispose()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    dispatched, result = _dispatch_winforms_sync(window, _dispose)
+    return bool(dispatched and result)
+
+
+def restore_hibernated_webview(window: Any) -> bool:
+    """Recreate the EdgeChrome WebView2 control after hibernate_webview when showing the window."""
+    if sys.platform != "win32" or window is None:
+        return False
+    form = getattr(window, "native", None)
+    if form is None or getattr(form, "IsDisposed", False):
+        return False
+    if not getattr(form, "_codex_hibernated", False):
+        return False
+
+    def _recreate() -> bool:
+        try:
+            if getattr(form, "IsDisposed", False) or not getattr(form, "_codex_hibernated", False):
+                return False
+            from webview.platforms.edgechromium import EdgeChrome
+
+            cache_dir = getattr(form, "_codex_hibernated_cache_dir", None)
+            if not cache_dir:
+                return False
+            new_browser = EdgeChrome(form, window, cache_dir)
+            form.browser = new_browser
+            form.webview = new_browser.webview
+            form._codex_hibernated = False
+            form._codex_hibernated_browser_pid = None
+            form._codex_hibernated_private_mode = False
+            try:
+                new_browser.webview.Focus()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    dispatched, result = _dispatch_winforms_sync(window, _recreate)
+    return bool(dispatched and result)
+
+
+def trim_process_memory(
+    database: Any,
+    window: Any = None,
+    *,
+    aggressive: bool = False,
+    lower_webview: bool = False,
+    trim_children: bool = False,
+) -> Dict[str, Any]:
+    """Reclaim SQLite caches, Python GC, .NET heap, and OS working set."""
+    result: Dict[str, Any] = {"ok": True, "closed_readers": 0, "before": {}, "after": {}}
+    if database is not None and hasattr(database, "trim_memory"):
+        try:
+            result = dict(database.trim_memory(aggressive=aggressive))
+        except Exception as err:
+            result = {"ok": False, "error": str(err), "before": {}, "after": {}}
+
+    trimmed_children = 0
+    if sys.platform == "win32":
+        if aggressive:
+            try:
+                import System  # type: ignore[import-not-found]
+
+                System.GC.Collect()
+                System.GC.WaitForPendingFinalizers()
+                System.GC.Collect()
+            except Exception:
+                pass
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            kernel32.SetProcessWorkingSetSize.restype = ctypes.c_int
+            handle = kernel32.GetCurrentProcess()
+            # SetProcessWorkingSetSize(hProcess, -1, -1) trims unused working set pages safely.
+            kernel32.SetProcessWorkingSetSize(
+                handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)
+            )
+        except Exception:
+            pass
+        if trim_children:
+            trimmed_children = _trim_descendant_working_sets()
+        if lower_webview and window is not None:
+            set_webview_memory_low(window, True)
+
+    result["trimmed_child_processes"] = trimmed_children
+    if database is not None and hasattr(database, "memory_stats"):
+        try:
+            result["after"] = database.memory_stats()
+        except Exception:
+            pass
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Shared Layout & Palette Spec for Native Floating Tray Panel
+# ---------------------------------------------------------------------------
+
+def _tray_palette(theme: str) -> Dict[str, Tuple[int, int, int, int]]:
+    """Return RGBA color tuples matching dark or light dashboard aesthetics."""
+    if theme == "light":
+        return {
+            "bg": (248, 250, 252, 255),
+            "border": (203, 213, 225, 255),
+            "card": (255, 255, 255, 255),
+            "card_border": (226, 232, 240, 255),
+            "track": (226, 232, 240, 255),
+            "pill_active": (37, 99, 235, 255),
+            "pill_active_text": (255, 255, 255, 255),
+            "pill_hover": (203, 213, 225, 255),
+            "text": (15, 23, 42, 255),
+            "subtext": (71, 85, 105, 255),
+            "muted": (100, 116, 139, 255),
+            "accent_cost": (5, 150, 105, 255),
+            "accent_req": (217, 119, 6, 255),
+            "accent_tok": (37, 99, 235, 255),
+            "accent_cache": (124, 58, 237, 255),
+            "bar": (59, 130, 246, 210),
+            "bar_hover": (29, 78, 216, 255),
+            "bar_zero": (226, 232, 240, 255),
+            "grid": (226, 232, 240, 180),
+            "btn_primary": (37, 99, 235, 255),
+            "btn_primary_hover": (29, 78, 216, 255),
+            "btn_primary_text": (255, 255, 255, 255),
+            "btn_sec": (238, 242, 247, 255),
+            "btn_sec_hover": (226, 232, 240, 255),
+            "btn_danger_hover": (254, 226, 226, 255),
+            "btn_danger_text": (220, 38, 38, 255),
+            "dot_codex": (37, 99, 235, 255),
+            "dot_agy": (124, 58, 237, 255),
+            "dot_hermes": (5, 150, 105, 255),
+        }
+    return {
+        "bg": (19, 26, 36, 255),
+        "border": (43, 56, 76, 255),
+        "card": (26, 36, 51, 255),
+        "card_border": (39, 53, 74, 255),
+        "track": (14, 20, 29, 255),
+        "pill_active": (59, 130, 246, 255),
+        "pill_active_text": (255, 255, 255, 255),
+        "pill_hover": (39, 53, 74, 255),
+        "text": (237, 242, 247, 255),
+        "subtext": (148, 163, 184, 255),
+        "muted": (100, 116, 139, 255),
+        "accent_cost": (52, 211, 153, 255),
+        "accent_req": (251, 191, 36, 255),
+        "accent_tok": (96, 165, 250, 255),
+        "accent_cache": (167, 139, 250, 255),
+        "bar": (96, 165, 250, 205),
+        "bar_hover": (147, 197, 253, 255),
+        "bar_zero": (36, 50, 69, 255),
+        "grid": (46, 61, 82, 160),
+        "btn_primary": (37, 99, 235, 255),
+        "btn_primary_hover": (59, 130, 246, 255),
+        "btn_primary_text": (255, 255, 255, 255),
+        "btn_sec": (30, 41, 59, 255),
+        "btn_sec_hover": (45, 59, 82, 255),
+        "btn_danger_hover": (127, 29, 29, 220),
+        "btn_danger_text": (248, 113, 113, 255),
+        "dot_codex": (96, 165, 250, 255),
+        "dot_agy": (167, 139, 250, 255),
+        "dot_hermes": (52, 211, 153, 255),
+    }
+
+
+def _popup_hit_rects() -> Dict[str, Tuple[int, int, int, int]]:
+    """Return logical (x, y, w, h) hit rectangles for the 356x456 floating tray panel."""
+    rects: Dict[str, Tuple[int, int, int, int]] = {}
+    # Range segmented tabs (4 buttons)
+    rx, ry, rw, rh = 176, 13, 168, 26
+    tab_w = rw // len(TRAY_RANGES)
+    for idx, (key, _label) in enumerate(TRAY_RANGES):
+        rects[f"range:{key}"] = (rx + idx * tab_w, ry, tab_w, rh)
+    # Metric segmented tabs (3 buttons)
+    mx, my, mw, mh = 212, 200, 124, 22
+    mw_each = mw // len(TRAY_METRICS)
+    for idx, (key, _label) in enumerate(TRAY_METRICS):
+        rects[f"metric:{key}"] = (mx + idx * mw_each, my, mw_each, mh)
+    # Chart plot area
+    rects["chart"] = (22, 232, 312, 82)
+    # Footer buttons
+    rects["btn:open"] = (12, 414, 92, 30)
+    rects["btn:refresh"] = (110, 414, 54, 30)
+    rects["btn:trim"] = (170, 414, 122, 30)
+    rects["btn:quit"] = (298, 414, 46, 30)
+    return rects
+
+
+def _point_in_rect(px: float, py: float, rect: Tuple[int, int, int, int]) -> bool:
+    x, y, w, h = rect
+    return x <= px <= x + w and y <= py <= y + h
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max(1, max_chars - 1)] + "…"
+
+
+# ---------------------------------------------------------------------------
+# Windows Native WinForms GDI+ Floating Tray Panel + NotifyIcon
+# ---------------------------------------------------------------------------
+
+class _WinFormsTrayPopup:
+    """Zero-WebView, DPI-aware GDI+ floating usage panel modeled after CC Switch."""
+
+    def __init__(
+        self,
+        *,
+        panel_data_loader: Callable[[str], Dict[str, Any]],
+        theme_getter: Callable[[], str],
+        on_open: Callable[[], None],
+        on_refresh: Callable[[], None],
+        on_trim: Callable[[], Dict[str, Any]],
+        on_quit: Callable[[], None],
+    ) -> None:
+        self._load_data = panel_data_loader
+        self._theme_getter = theme_getter
+        self._on_open = on_open
+        self._on_refresh = on_refresh
+        self._on_trim = on_trim
+        self._on_quit = on_quit
+
+        self._form: Any = None
+        self._bitmap: Any = None
+        self._scale: float = 1.0
+        self._range: str = "today"
+        self._metric: str = "tokens"
+        self._data: Dict[str, Any] = {}
+        self._hover_id: Optional[str] = None
+        self._hover_bar: int = -1
+        self._bar_rects: List[Tuple[float, float, float, float]] = []
+        self._last_hide_mono: float = 0.0
+        self._trim_flash_text: Optional[str] = None
+        self._trim_flash_until: float = 0.0
+        self._hits = _popup_hit_rects()
+
+    @property
+    def visible(self) -> bool:
+        try:
+            return self._form is not None and not self._form.IsDisposed and bool(self._form.Visible)
+        except Exception:
+            return False
+
+    def _ensure_form(self) -> Any:
+        if self._form is not None and not getattr(self._form, "IsDisposed", True):
+            return self._form
+
+        from System.Drawing import Region, Size  # type: ignore[import-not-found]
+        from System.Windows.Forms import (
+            AutoScaleMode,
+            Form,
+            FormBorderStyle,
+            FormStartPosition,
+        )
+
+        form = Form()
+        form.FormBorderStyle = getattr(FormBorderStyle, "None")
+        form.StartPosition = FormStartPosition.Manual
+        form.ShowInTaskbar = False
+        form.TopMost = True
+        form.KeyPreview = True
+        form.AutoScaleMode = getattr(AutoScaleMode, "None")
+        dpi = getattr(form, "DeviceDpi", 96) or 96
+        self._scale = max(1.0, float(dpi) / 96.0)
+        phys_w = int(round(TRAY_PANEL_WIDTH * self._scale))
+        phys_h = int(round(TRAY_PANEL_HEIGHT * self._scale))
+        form.ClientSize = Size(phys_w, phys_h)
+        form.Region = Region(self._rounded_path(0, 0, phys_w, phys_h, 14.0 * self._scale))
+
+        form.Paint += self._on_paint
+        form.MouseMove += self._on_mouse_move
+        form.MouseLeave += self._on_mouse_leave
+        form.MouseClick += self._on_mouse_click
+        form.Deactivate += self._on_deactivate
+        form.KeyDown += self._on_key_down
+        self._form = form
+        return form
+
+    @staticmethod
+    def _rounded_path(x: float, y: float, w: float, h: float, r: float) -> Any:
+        from System.Drawing.Drawing2D import GraphicsPath
+
+        path = GraphicsPath()
+        d = max(1.0, min(r * 2.0, w, h))
+        path.AddArc(float(x), float(y), d, d, 180.0, 90.0)
+        path.AddArc(float(x + w - d), float(y), d, d, 270.0, 90.0)
+        path.AddArc(float(x + w - d), float(y + h - d), d, d, 0.0, 90.0)
+        path.AddArc(float(x), float(y + h - d), d, d, 90.0, 90.0)
+        path.CloseFigure()
+        return path
+
+    @staticmethod
+    def _color(rgba: Tuple[int, int, int, int]) -> Any:
+        from System.Drawing import Color
+
+        return Color.FromArgb(rgba[3], rgba[0], rgba[1], rgba[2])
+
+    def _dispose_bitmap(self) -> None:
+        if self._bitmap is not None:
+            try:
+                self._bitmap.Dispose()
+            except Exception:
+                pass
+            self._bitmap = None
+
+    def _on_deactivate(self, _sender: Any, _args: Any) -> None:
+        self.hide()
+
+    def _on_key_down(self, _sender: Any, args: Any) -> None:
+        from System.Windows.Forms import Keys
+
+        if args.KeyCode == Keys.Escape:
+            self.hide()
+
+    def _on_mouse_leave(self, _sender: Any, _args: Any) -> None:
+        if self._hover_id is not None or self._hover_bar != -1:
+            self._hover_id = None
+            self._hover_bar = -1
+            self._redraw()
+
+    def _on_mouse_move(self, _sender: Any, args: Any) -> None:
+        from System.Windows.Forms import Cursors
+
+        lx = args.X / self._scale
+        ly = args.Y / self._scale
+        new_hover: Optional[str] = None
+        for key, rect in self._hits.items():
+            if key == "chart":
+                continue
+            if _point_in_rect(lx, ly, rect):
+                new_hover = key
+                break
+
+        new_bar = -1
+        if new_hover is None and _point_in_rect(lx, ly, self._hits["chart"]):
+            for idx, (bx, by, bw, bh) in enumerate(self._bar_rects):
+                if bx - 2 <= lx <= bx + bw + 2 and 228 <= ly <= 316:
+                    new_bar = idx
+                    break
+
+        if self._form is not None:
+            self._form.Cursor = Cursors.Hand if (new_hover is not None or new_bar >= 0) else Cursors.Default
+
+        if new_hover != self._hover_id or new_bar != self._hover_bar:
+            self._hover_id = new_hover
+            self._hover_bar = new_bar
+            self._redraw()
+
+    def _on_mouse_click(self, _sender: Any, args: Any) -> None:
+        from System.Windows.Forms import MouseButtons
+
+        if args.Button != MouseButtons.Left:
+            return
+        lx = args.X / self._scale
+        ly = args.Y / self._scale
+        for key, rect in self._hits.items():
+            if key == "chart" or not _point_in_rect(lx, ly, rect):
+                continue
+            if key.startswith("range:"):
+                new_range = key.split(":", 1)[1]
+                if new_range != self._range:
+                    self._range = new_range
+                    self._hover_bar = -1
+                    self.refresh_data_async()
+                return
+            if key.startswith("metric:"):
+                new_metric = key.split(":", 1)[1]
+                if new_metric != self._metric:
+                    self._metric = new_metric
+                    self._redraw()
+                return
+            if key == "btn:open":
+                self.hide()
+                self._on_open()
+                return
+            if key == "btn:refresh":
+                self._on_refresh()
+                self.refresh_data_async()
+                return
+            if key == "btn:trim":
+                self._run_trim_async()
+                return
+            if key == "btn:quit":
+                self.hide()
+                self._on_quit()
+                return
+
+    def _run_trim_async(self) -> None:
+        def _worker() -> None:
+            res = self._on_trim()
+            after_mb = (res.get("after") or {}).get("working_set_mb")
+            before_mb = (res.get("before") or {}).get("working_set_mb")
+            if isinstance(before_mb, (int, float)) and isinstance(after_mb, (int, float)):
+                freed = max(0.0, before_mb - after_mb)
+                flash = f"已释放 -{freed:.0f}M" if freed >= 1.0 else f"已整理 {after_mb:.0f}M"
+            else:
+                flash = "已释放内存"
+            self._trim_flash_text = flash
+            self._trim_flash_until = time.monotonic() + 2.5
+            fresh = self._safe_load_data(self._range)
+            self._dispatch_on_form(lambda: self._apply_data(fresh))
+
+        threading.Thread(target=_worker, name="codex-token-tray-trim", daemon=True).start()
+
+    def _safe_load_data(self, range_key: str) -> Dict[str, Any]:
+        try:
+            data = self._load_data(range_key)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _dispatch_on_form(self, fn: Callable[[], None]) -> None:
+        form = self._form
+        if form is None or getattr(form, "IsDisposed", True):
+            return
+        try:
+            from System import Action
+
+            if getattr(form, "InvokeRequired", False):
+                form.BeginInvoke(Action(fn))
+            else:
+                fn()
+        except Exception:
+            pass
+
+    def _apply_data(self, data: Dict[str, Any]) -> None:
+        if data:
+            self._data = data
+        if self.visible:
+            self._redraw()
+
+    def refresh_data_async(self) -> None:
+        target_range = self._range
+
+        def _worker() -> None:
+            data = self._safe_load_data(target_range)
+            if target_range == self._range:
+                self._dispatch_on_form(lambda: self._apply_data(data))
+
+        threading.Thread(target=_worker, name="codex-token-tray-panel-data", daemon=True).start()
+
+    def toggle_at_cursor(self) -> None:
+        if self.visible:
+            self.hide()
+            return
+        if should_suppress_reopen_after_blur(self._last_hide_mono, time.monotonic()):
+            return
+        self.show_at_cursor()
+
+    def show_at_cursor(self) -> None:
+        from System.Drawing import Point
+        from System.Windows.Forms import Cursor, Screen
+
+        form = self._ensure_form()
+        cursor = Cursor.Position
+        screen = Screen.FromPoint(cursor)
+        wa = screen.WorkingArea
+        phys_w = form.ClientSize.Width
+        phys_h = form.ClientSize.Height
+        margin = int(round(TRAY_PANEL_MARGIN * self._scale))
+        px, py = compute_tray_popup_position(
+            cursor.X, cursor.Y, wa.Left, wa.Top, wa.Width, wa.Height,
+            panel_w=phys_w, panel_h=phys_h, margin=margin,
+        )
+        form.Location = Point(px, py)
+        if not self._data or self._data.get("range") != self._range:
+            self._data = self._safe_load_data(self._range)
+        self._hover_id = None
+        self._hover_bar = -1
+        self._render_bitmap()
+        form.Show()
+        form.Activate()
+        form.Invalidate()
+        self.refresh_data_async()
+
+    def hide(self) -> None:
+        if self._form is not None and not getattr(self._form, "IsDisposed", True):
+            try:
+                if self._form.Visible:
+                    self._form.Hide()
+                    self._last_hide_mono = time.monotonic()
+            except Exception:
+                pass
+        self._dispose_bitmap()
+
+    def notify_changed(self) -> None:
+        if self.visible:
+            self.refresh_data_async()
+
+    def dispose(self) -> None:
+        self._dispose_bitmap()
+        if self._form is not None:
+            try:
+                self._form.Close()
+                self._form.Dispose()
+            except Exception:
+                pass
+            self._form = None
+
+    def _redraw(self) -> None:
+        if not self.visible:
+            return
+        self._render_bitmap()
+        try:
+            self._form.Invalidate()
+        except Exception:
+            pass
+
+    def _on_paint(self, _sender: Any, args: Any) -> None:
+        if self._bitmap is None:
+            self._render_bitmap()
+        if self._bitmap is not None:
+            args.Graphics.DrawImageUnscaled(self._bitmap, 0, 0)
+
+    def _render_bitmap(self) -> None:
+        from System.Drawing import (
+            Bitmap,
+            Font,
+            FontStyle,
+            Graphics,
+            Pen,
+            RectangleF,
+            SolidBrush,
+            StringAlignment,
+            StringFormat,
+            StringTrimming,
+        )
+        from System.Drawing.Drawing2D import PixelOffsetMode, SmoothingMode
+        from System.Drawing.Text import TextRenderingHint
+
+        phys_w = int(round(TRAY_PANEL_WIDTH * self._scale))
+        phys_h = int(round(TRAY_PANEL_HEIGHT * self._scale))
+        self._dispose_bitmap()
+        bmp = Bitmap(phys_w, phys_h)
+        g = Graphics.FromImage(bmp)
+        try:
+            g.SmoothingMode = SmoothingMode.AntiAlias
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit
+            g.ScaleTransform(self._scale, self._scale)
+
+            try:
+                theme = self._theme_getter() or "dark"
+            except Exception:
+                theme = "dark"
+            pal = _tray_palette(theme)
+
+            def brush(key: str) -> Any:
+                return SolidBrush(self._color(pal[key]))
+
+            def pen(key: str, width: float = 1.0) -> Any:
+                return Pen(self._color(pal[key]), float(width))
+
+            def fill_round(x: float, y: float, w: float, h: float, r: float, color_key: str, border_key: Optional[str] = None) -> None:
+                path = self._rounded_path(x, y, w, h, r)
+                b = brush(color_key)
+                g.FillPath(b, path)
+                b.Dispose()
+                if border_key:
+                    p = pen(border_key, 1.0)
+                    g.DrawPath(p, path)
+                    p.Dispose()
+                path.Dispose()
+
+            sf_left = StringFormat()
+            sf_left.Alignment = StringAlignment.Near
+            sf_left.LineAlignment = StringAlignment.Center
+            sf_left.Trimming = StringTrimming.EllipsisCharacter
+            sf_center = StringFormat()
+            sf_center.Alignment = StringAlignment.Center
+            sf_center.LineAlignment = StringAlignment.Center
+            sf_right = StringFormat()
+            sf_right.Alignment = StringAlignment.Far
+            sf_right.LineAlignment = StringAlignment.Center
+
+            font_family = "Microsoft YaHei UI"
+            f_title = Font(font_family, 9.5, FontStyle.Bold)
+            f_small = Font(font_family, 7.6, FontStyle.Regular)
+            f_tiny = Font(font_family, 7.0, FontStyle.Regular)
+            f_kpi_label = Font(font_family, 7.8, FontStyle.Regular)
+            f_kpi_val = Font(font_family, 13.0, FontStyle.Bold)
+            f_btn = Font(font_family, 8.0, FontStyle.Bold)
+            f_btn_reg = Font(font_family, 7.8, FontStyle.Regular)
+
+            def draw_txt(txt: str, font: Any, color_key: str, x: float, y: float, w: float, h: float, sf: Any = sf_left) -> None:
+                b = brush(color_key)
+                g.DrawString(txt, font, b, RectangleF(float(x), float(y), float(w), float(h)), sf)
+                b.Dispose()
+
+            # Background & subtle outer border
+            g.Clear(self._color(pal["bg"]))
+            fill_round(0.5, 0.5, TRAY_PANEL_WIDTH - 1.0, TRAY_PANEL_HEIGHT - 1.0, 14.0, "bg", "border")
+
+            # --- Header ---
+            dot_b = brush("accent_tok")
+            g.FillEllipse(dot_b, 14.0, 21.0, 8.0, 8.0)
+            dot_b.Dispose()
+            draw_txt("Codex Token", f_title, "text", 27, 11, 96, 18)
+            updated = str(self._data.get("updated_at") or "--:--:--")
+            draw_txt(f"更新 {updated}", f_tiny, "muted", 27, 27, 120, 14)
+
+            # Range segmented pill control
+            fill_round(176, 13, 168, 26, 7.0, "track", "card_border")
+            for key, label in TRAY_RANGES:
+                rx, ry, rw, rh = self._hits[f"range:{key}"]
+                active = self._range == key
+                hovered = self._hover_id == f"range:{key}"
+                if active:
+                    fill_round(rx + 2, ry + 2, rw - 4, rh - 4, 5.0, "pill_active")
+                elif hovered:
+                    fill_round(rx + 2, ry + 2, rw - 4, rh - 4, 5.0, "pill_hover")
+                draw_txt(
+                    label, f_small,
+                    "pill_active_text" if active else "subtext",
+                    rx, ry, rw, rh, sf_center,
+                )
+
+            # --- 2x2 KPI Summary Cards ---
+            summary = self._data.get("summary") if isinstance(self._data.get("summary"), Mapping) else {}
+            cost_val = summary.get("cost_usd")
+            save_val = float(summary.get("cache_savings_usd") or 0.0)
+            cost_mode = str(self._data.get("cost_mode") or "after")
+            req_cnt = int(summary.get("request_count") or 0)
+            tot_tok = int(summary.get("total_tokens") or 0)
+            in_tok = int(summary.get("input_tokens") or 0)
+            out_tok = int(summary.get("output_tokens") or 0)
+            cache_read = int(summary.get("cached_input_tokens") or 0)
+            cache_write = int(summary.get("cache_write_input_tokens") or 0)
+            cache_rate = summary.get("cache_hit_rate")
+
+            sources = self._data.get("sources") if isinstance(self._data.get("sources"), list) else []
+            src_req_sub = " · ".join(
+                f"{s.get('label', '')} {format_compact_count(s.get('request_count', 0))}"
+                for s in sources[:2]
+            ) or "暂无活跃来源"
+
+            cost_sub = (
+                f"缓存省 {format_tray_cost(save_val)}"
+                if save_val >= 0.001
+                else ("折前估算" if cost_mode == "before" else "折后估算")
+            )
+            cards = [
+                (12, 50, "预估费用", format_tray_cost(cost_val), cost_sub, "accent_cost"),
+                (182, 50, "请求次数", format_compact_count(req_cnt), src_req_sub, "accent_req"),
+                (12, 118, "总 Token", format_compact_tokens(tot_tok),
+                 f"入 {format_compact_tokens(in_tok)} · 出 {format_compact_tokens(out_tok)}", "accent_tok"),
+                (182, 118, "缓存命中率", format_tray_cache_rate(cache_rate),
+                 f"读 {format_compact_tokens(cache_read)} · 写 {format_compact_tokens(cache_write)}", "accent_cache"),
+            ]
+            for cx, cy, label, value, sub, accent in cards:
+                fill_round(cx, cy, 162, 60, 10.0, "card", "card_border")
+                # Accent top bar indicator
+                ab = brush(accent)
+                g.FillEllipse(ab, float(cx + 10), float(cy + 11), 5.0, 5.0)
+                ab.Dispose()
+                draw_txt(label, f_kpi_label, "subtext", cx + 19, cy + 6, 130, 16)
+                draw_txt(value, f_kpi_val, "text", cx + 10, cy + 21, 144, 22)
+                draw_txt(_truncate_text(sub, 24), f_tiny, "muted", cx + 10, cy + 43, 144, 13)
+
+            # --- Trend Bar Chart Card ---
+            fill_round(12, 188, 332, 148, 10.0, "card", "card_border")
+            trend = self._data.get("trend") if isinstance(self._data.get("trend"), list) else []
+            title_txt = TRAY_RANGE_TITLES.get(self._range, "用量趋势")
+
+            # If hovering a bar, show exact bucket tooltip in title area!
+            if 0 <= self._hover_bar < len(trend):
+                hb = trend[self._hover_bar]
+                hv = hb.get(self._metric, 0)
+                header_left = f"{hb.get('key', '')} · {format_tray_metric_value(self._metric, hv)}"
+                draw_txt(_truncate_text(header_left, 28), f_small, "accent_tok", 22, 200, 188, 22)
+            else:
+                draw_txt(title_txt, f_small, "text", 22, 200, 180, 22)
+
+            # Metric switcher pills
+            fill_round(212, 200, 124, 22, 6.0, "track", "card_border")
+            for key, label in TRAY_METRICS:
+                mx, my, mw, mh = self._hits[f"metric:{key}"]
+                active = self._metric == key
+                hovered = self._hover_id == f"metric:{key}"
+                if active:
+                    fill_round(mx + 2, my + 2, mw - 4, mh - 4, 4.0, "pill_active")
+                elif hovered:
+                    fill_round(mx + 2, my + 2, mw - 4, mh - 4, 4.0, "pill_hover")
+                draw_txt(
+                    label, f_tiny,
+                    "pill_active_text" if active else "subtext",
+                    mx, my, mw, mh, sf_center,
+                )
+
+            # Plot area
+            px0, py0, pw, ph = 22.0, 232.0, 312.0, 80.0
+            grid_pen = pen("grid", 1.0)
+            g.DrawLine(grid_pen, px0, py0 + ph, px0 + pw, py0 + ph)
+            g.DrawLine(grid_pen, px0, py0 + ph * 0.5, px0 + pw, py0 + ph * 0.5)
+            grid_pen.Dispose()
+
+            self._bar_rects = []
+            values = [float(item.get(self._metric) or 0.0) for item in trend]
+            max_val = max(values) if values else 0.0
+            if not trend or max_val <= 0.0:
+                draw_txt("当前时间范围暂无用量记录", f_small, "muted", px0, py0 + 24, pw, 24, sf_center)
+            else:
+                # Peak label at top-right of plot
+                draw_txt(f"峰值 {format_tray_metric_value(self._metric, max_val)}", f_tiny, "muted", px0, py0 - 3, pw, 12, sf_right)
+                n_bars = len(trend)
+                slot = pw / max(1, n_bars)
+                bar_w = max(3.0, min(18.0, slot * 0.66))
+                usable_h = ph - 12.0
+                for idx, val in enumerate(values):
+                    bx = px0 + idx * slot + (slot - bar_w) * 0.5
+                    if val > 0.0:
+                        bh = max(3.0, (val / max_val) * usable_h)
+                        by = py0 + ph - bh
+                        ckey = "bar_hover" if idx == self._hover_bar else "bar"
+                    else:
+                        bh = 2.0
+                        by = py0 + ph - bh
+                        ckey = "bar_zero"
+                    self._bar_rects.append((bx, by, bar_w, bh))
+                    fill_round(bx, by, bar_w, bh, min(3.0, bar_w * 0.4), ckey)
+
+                # X-axis labels: first, mid, last
+                first_lbl = str(trend[0].get("label") or "")
+                last_lbl = str(trend[-1].get("label") or "")
+                draw_txt(first_lbl, f_tiny, "muted", px0, py0 + ph + 2, 70, 14, sf_left)
+                if n_bars >= 4:
+                    mid_lbl = str(trend[n_bars // 2].get("label") or "")
+                    draw_txt(mid_lbl, f_tiny, "muted", px0 + pw * 0.35, py0 + ph + 2, pw * 0.30, 14, sf_center)
+                if n_bars >= 2:
+                    draw_txt(last_lbl, f_tiny, "muted", px0 + pw - 70, py0 + ph + 2, 70, 14, sf_right)
+
+            # --- Compact Sources & Top Models Strip ---
+            fill_round(12, 344, 332, 60, 10.0, "card", "card_border")
+            if sources:
+                sx = 22.0
+                for s in sources[:3]:
+                    sk = str(s.get("kind") or "codex")
+                    dot_key = "dot_codex" if sk == "codex" else ("dot_agy" if sk == "antigravity" else "dot_hermes")
+                    sb = brush(dot_key)
+                    g.FillEllipse(sb, sx, 357.0, 6.0, 6.0)
+                    sb.Dispose()
+                    pill_txt = f"{s.get('label', sk)} {format_compact_tokens(s.get('total_tokens', 0))}"
+                    draw_txt(pill_txt, f_small, "text", sx + 9, 351, 94, 18)
+                    sx += 106.0
+            else:
+                draw_txt("来源分布：暂无记录", f_small, "muted", 22, 351, 310, 18)
+
+            top_models = self._data.get("top_models") if isinstance(self._data.get("top_models"), list) else []
+            if top_models:
+                model_parts = [
+                    f"{_truncate_text(str(m.get('model') or ''), 18)} ({format_compact_tokens(m.get('total_tokens', 0))})"
+                    for m in top_models[:2]
+                ]
+                draw_txt("Top 模型：" + " · ".join(model_parts), f_tiny, "subtext", 22, 376, 312, 18)
+            else:
+                draw_txt("Top 模型：暂无记录", f_tiny, "muted", 22, 376, 312, 18)
+
+            # --- Footer Action Bar ---
+            mem_mb = self._data.get("memory_mb")
+            if self._trim_flash_text and time.monotonic() < self._trim_flash_until:
+                trim_label = self._trim_flash_text
+            elif isinstance(mem_mb, (int, float)):
+                trim_label = f"释放内存 {mem_mb:.0f}M"
+            else:
+                trim_label = "释放内存"
+
+            buttons = [
+                ("btn:open", "打开主窗口", True, False),
+                ("btn:refresh", "刷新", False, False),
+                ("btn:trim", trim_label, False, False),
+                ("btn:quit", "退出", False, True),
+            ]
+            for bid, label, is_primary, is_danger in buttons:
+                bx, by, bw, bh = self._hits[bid]
+                hovered = self._hover_id == bid
+                if is_primary:
+                    bg_k = "btn_primary_hover" if hovered else "btn_primary"
+                    txt_k = "btn_primary_text"
+                    fill_round(bx, by, bw, bh, 7.0, bg_k)
+                elif is_danger:
+                    bg_k = "btn_danger_hover" if hovered else "btn_sec"
+                    txt_k = "btn_danger_text" if hovered else "subtext"
+                    fill_round(bx, by, bw, bh, 7.0, bg_k, "card_border")
+                else:
+                    bg_k = "btn_sec_hover" if hovered else "btn_sec"
+                    txt_k = "text"
+                    fill_round(bx, by, bw, bh, 7.0, bg_k, "card_border")
+                draw_txt(label, f_btn if is_primary else f_btn_reg, txt_k, bx, by, bw, bh, sf_center)
+
+            for f in (f_title, f_small, f_tiny, f_kpi_label, f_kpi_val, f_btn, f_btn_reg):
+                f.Dispose()
+            sf_left.Dispose()
+            sf_center.Dispose()
+            sf_right.Dispose()
+        finally:
+            g.Dispose()
+        self._bitmap = bmp
+
+
 class _WinFormsTrayBackend:
-    """Windows system tray powered by WinForms NotifyIcon on the pywebview UI thread."""
+    """Windows system tray powered by WinForms NotifyIcon + GDI+ floating usage popup."""
 
     def __init__(
         self,
@@ -261,12 +1533,16 @@ class _WinFormsTrayBackend:
         *,
         on_show: Callable[[], None],
         on_refresh: Callable[[], None],
+        on_trim: Callable[[], Dict[str, Any]],
         on_quit: Callable[[], None],
+        panel_data_loader: Callable[[str], Dict[str, Any]],
+        theme_getter: Callable[[], str],
         icon_candidates: tuple[Path, ...] = (),
     ) -> None:
         self._window = window
         self._on_show = on_show
         self._on_refresh = on_refresh
+        self._on_trim = on_trim
         self._on_quit = on_quit
         self._icon_candidates = icon_candidates
         self._notify_icon: Any = None
@@ -274,24 +1550,18 @@ class _WinFormsTrayBackend:
         self._tokens_item: Any = None
         self._cost_item: Any = None
         self._cache_item: Any = None
+        self._popup = _WinFormsTrayPopup(
+            panel_data_loader=panel_data_loader,
+            theme_getter=theme_getter,
+            on_open=on_show,
+            on_refresh=on_refresh,
+            on_trim=on_trim,
+            on_quit=on_quit,
+        )
         self._active = False
 
     def _dispatch(self, fn: Callable[[], None]) -> bool:
-        native = getattr(self._window, "native", None)
-        if native is None:
-            return False
-        try:
-            from System import Action
-
-            if getattr(native, "IsDisposed", False):
-                return False
-            if getattr(native, "InvokeRequired", False):
-                native.BeginInvoke(Action(fn))
-            else:
-                fn()
-            return True
-        except Exception:
-            return False
+        return _dispatch_winforms(self._window, fn)
 
     def _load_icon(self) -> Any:
         from System.Drawing import Icon, SystemIcons
@@ -327,6 +1597,8 @@ class _WinFormsTrayBackend:
             )
 
             menu = ContextMenuStrip()
+            panel_item = ToolStripMenuItem("实时用量面板")
+            panel_item.Click += lambda _s, _e: self._popup.show_at_cursor()
             tokens_item = ToolStripMenuItem(summary["tokens_line"])
             tokens_item.Enabled = False
             cost_item = ToolStripMenuItem(summary["cost_line"])
@@ -335,20 +1607,28 @@ class _WinFormsTrayBackend:
             cache_item.Enabled = False
 
             open_item = ToolStripMenuItem("打开主窗口")
-            open_item.Click += lambda _s, _e: self._on_show()
+            open_item.Click += lambda _s, _e: (self._popup.hide(), self._on_show())
             refresh_item = ToolStripMenuItem("立即刷新数据")
             refresh_item.Click += lambda _s, _e: self._on_refresh()
+            trim_item = ToolStripMenuItem("释放内存")
+            trim_item.Click += lambda _s, _e: threading.Thread(
+                target=self._on_trim, name="codex-token-menu-trim", daemon=True
+            ).start()
             quit_item = ToolStripMenuItem("退出应用")
-            quit_item.Click += lambda _s, _e: self._on_quit()
+            quit_item.Click += lambda _s, _e: (self._popup.hide(), self._on_quit())
 
+            menu.Items.Add(panel_item)
+            menu.Items.Add(ToolStripSeparator())
             menu.Items.Add(tokens_item)
             menu.Items.Add(cost_item)
             menu.Items.Add(cache_item)
             menu.Items.Add(ToolStripSeparator())
             menu.Items.Add(open_item)
             menu.Items.Add(refresh_item)
+            menu.Items.Add(trim_item)
             menu.Items.Add(ToolStripSeparator())
             menu.Items.Add(quit_item)
+            menu.Opening += lambda _s, _e: self._popup.hide()
 
             icon = NotifyIcon()
             icon.Icon = self._load_icon()
@@ -357,10 +1637,14 @@ class _WinFormsTrayBackend:
 
             def _on_mouse_click(_sender: Any, args: Any) -> None:
                 if args.Button == MouseButtons.Left:
-                    self._on_show()
+                    self._popup.toggle_at_cursor()
+
+            def _on_double_click(_sender: Any, _args: Any) -> None:
+                self._popup.hide()
+                self._on_show()
 
             icon.MouseClick += _on_mouse_click
-            icon.DoubleClick += lambda _s, _e: self._on_show()
+            icon.DoubleClick += _on_double_click
             icon.Visible = True
 
             self._menu = menu
@@ -370,10 +1654,8 @@ class _WinFormsTrayBackend:
             self._notify_icon = icon
             self._active = True
 
-        ok = self._dispatch(_create)
-        if ok:
-            self._active = True
-        return ok
+        dispatched, created = _dispatch_winforms_sync(self._window, _create)
+        return bool(dispatched and (created is not False) and self._active)
 
     def update(self, summary: Dict[str, str]) -> None:
         if not self._active:
@@ -389,11 +1671,13 @@ class _WinFormsTrayBackend:
                 self._cost_item.Text = summary["cost_line"]
             if self._cache_item is not None:
                 self._cache_item.Text = summary["cache_line"]
+            self._popup.notify_changed()
 
         self._dispatch(_apply)
 
     def bring_to_front(self) -> None:
         def _activate() -> None:
+            self._popup.hide()
             native = getattr(self._window, "native", None)
             if native is None or getattr(native, "IsDisposed", False):
                 return
@@ -411,6 +1695,7 @@ class _WinFormsTrayBackend:
         self._active = False
 
         def _dispose() -> None:
+            self._popup.dispose()
             if self._notify_icon is not None:
                 try:
                     self._notify_icon.Visible = False
@@ -431,7 +1716,47 @@ class _WinFormsTrayBackend:
         self._dispatch(_dispose)
 
 
+# ---------------------------------------------------------------------------
+# macOS Native AppKit NSPopover Floating Tray Panel + NSStatusBar
+# ---------------------------------------------------------------------------
+
 _COCOA_DELEGATE_CLASS: Any = None
+_COCOA_PANEL_VIEW_CLASS: Any = None
+
+
+def _get_cocoa_panel_view_class() -> Any:
+    global _COCOA_PANEL_VIEW_CLASS
+    if _COCOA_PANEL_VIEW_CLASS is not None:
+        return _COCOA_PANEL_VIEW_CLASS
+    import AppKit
+    import Foundation
+    import objc
+
+    class _CodexTokenTrayPanelView(AppKit.NSView):
+        def initWithController_(self, ctrl):
+            frame = Foundation.NSMakeRect(0.0, 0.0, float(TRAY_PANEL_WIDTH), float(TRAY_PANEL_HEIGHT))
+            self = objc.super(_CodexTokenTrayPanelView, self).initWithFrame_(frame)
+            if self is None:
+                return None
+            self._ctrl = ctrl
+            self._hits = _popup_hit_rects()
+            return self
+
+        def isFlipped(self):
+            return True
+
+        def acceptsFirstMouse_(self, _event):
+            return True
+
+        def mouseDown_(self, event):
+            pt = self.convertPoint_fromView_(event.locationInWindow(), None)
+            self._ctrl.handle_click(float(pt.x), float(pt.y))
+
+        def drawRect_(self, _dirty):
+            self._ctrl.draw_cocoa_view(self)
+
+    _COCOA_PANEL_VIEW_CLASS = _CodexTokenTrayPanelView
+    return _COCOA_PANEL_VIEW_CLASS
 
 
 def _get_cocoa_delegate_class() -> Any:
@@ -449,6 +1774,11 @@ def _get_cocoa_delegate_class() -> Any:
             self._handlers = handlers
             return self
 
+        def togglePopover_(self, _sender):
+            fn = self._handlers.get("toggle_popover")
+            if fn:
+                fn()
+
         def openWindow_(self, _sender):
             fn = self._handlers.get("show")
             if fn:
@@ -456,6 +1786,11 @@ def _get_cocoa_delegate_class() -> Any:
 
         def refreshNow_(self, _sender):
             fn = self._handlers.get("refresh")
+            if fn:
+                fn()
+
+        def trimMemory_(self, _sender):
+            fn = self._handlers.get("trim")
             if fn:
                 fn()
 
@@ -469,7 +1804,7 @@ def _get_cocoa_delegate_class() -> Any:
 
 
 class _CocoaTrayBackend:
-    """macOS menu bar status item powered by AppKit NSStatusBar."""
+    """macOS menu bar status item with CC Switch-style native NSPopover usage panel."""
 
     def __init__(
         self,
@@ -477,19 +1812,30 @@ class _CocoaTrayBackend:
         *,
         on_show: Callable[[], None],
         on_refresh: Callable[[], None],
+        on_trim: Callable[[], Dict[str, Any]],
         on_quit: Callable[[], None],
+        panel_data_loader: Callable[[str], Dict[str, Any]],
+        theme_getter: Callable[[], str],
         icon_candidates: tuple[Path, ...] = (),
     ) -> None:
         self._window = window
         self._on_show = on_show
         self._on_refresh = on_refresh
+        self._on_trim = on_trim
         self._on_quit = on_quit
+        self._load_data = panel_data_loader
+        self._theme_getter = theme_getter
         self._icon_candidates = icon_candidates
         self._status_item: Any = None
         self._delegate: Any = None
-        self._tokens_item: Any = None
-        self._cost_item: Any = None
-        self._cache_item: Any = None
+        self._popover: Any = None
+        self._panel_view: Any = None
+        self._range: str = "today"
+        self._metric: str = "tokens"
+        self._data: Dict[str, Any] = {}
+        self._hits = _popup_hit_rects()
+        self._trim_flash_text: Optional[str] = None
+        self._trim_flash_until: float = 0.0
         self._active = False
 
     def _dispatch(self, fn: Callable[[], None]) -> bool:
@@ -500,6 +1846,262 @@ class _CocoaTrayBackend:
             return True
         except Exception:
             return False
+
+    def _safe_load_data(self, range_key: str) -> Dict[str, Any]:
+        try:
+            data = self._load_data(range_key)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _refresh_popover_async(self) -> None:
+        target_range = self._range
+
+        def _worker() -> None:
+            data = self._safe_load_data(target_range)
+            if target_range == self._range:
+                def _apply() -> None:
+                    if data:
+                        self._data = data
+                    if self._panel_view is not None:
+                        self._panel_view.setNeedsDisplay_(True)
+
+                self._dispatch(_apply)
+
+        threading.Thread(target=_worker, name="codex-token-cocoa-tray-data", daemon=True).start()
+
+    def _toggle_popover(self) -> None:
+        if self._popover is None or self._status_item is None:
+            self._on_show()
+            return
+        if self._popover.isShown():
+            self._popover.performClose_(None)
+            return
+        button = self._status_item.button()
+        if button is None:
+            self._on_show()
+            return
+        if self._panel_view is not None:
+            self._panel_view.setNeedsDisplay_(True)
+        import AppKit
+
+        self._popover.showRelativeToRect_ofView_preferredEdge_(button.bounds(), button, AppKit.NSRectEdgeMinY)
+        # Never block the macOS main thread on SQLite queries when opening the popover.
+        self._refresh_popover_async()
+
+    def handle_click(self, lx: float, ly: float) -> None:
+        for key, rect in self._hits.items():
+            if key == "chart" or not _point_in_rect(lx, ly, rect):
+                continue
+            if key.startswith("range:"):
+                new_range = key.split(":", 1)[1]
+                if new_range != self._range:
+                    self._range = new_range
+                    self._refresh_popover_async()
+                return
+            if key.startswith("metric:"):
+                new_metric = key.split(":", 1)[1]
+                if new_metric != self._metric:
+                    self._metric = new_metric
+                    if self._panel_view is not None:
+                        self._panel_view.setNeedsDisplay_(True)
+                return
+            if key == "btn:open":
+                if self._popover is not None:
+                    self._popover.performClose_(None)
+                self._on_show()
+                return
+            if key == "btn:refresh":
+                self._on_refresh()
+                self._refresh_popover_async()
+                return
+            if key == "btn:trim":
+                def _worker() -> None:
+                    res = self._on_trim()
+                    after_mb = (res.get("after") or {}).get("working_set_mb")
+                    before_mb = (res.get("before") or {}).get("working_set_mb")
+                    if isinstance(before_mb, (int, float)) and isinstance(after_mb, (int, float)):
+                        freed = max(0.0, before_mb - after_mb)
+                        self._trim_flash_text = f"已释放 -{freed:.0f}M" if freed >= 1.0 else f"已整理 {after_mb:.0f}M"
+                    else:
+                        self._trim_flash_text = "已释放内存"
+                    self._trim_flash_until = time.monotonic() + 2.5
+                    self._refresh_popover_async()
+
+                threading.Thread(target=_worker, name="codex-token-cocoa-trim", daemon=True).start()
+                return
+            if key == "btn:quit":
+                if self._popover is not None:
+                    self._popover.performClose_(None)
+                self._on_quit()
+                return
+
+    def draw_cocoa_view(self, _view: Any) -> None:
+        import AppKit
+        import Foundation
+
+        try:
+            theme = self._theme_getter() or "dark"
+        except Exception:
+            theme = "dark"
+        pal = _tray_palette(theme)
+
+        def nscolor(key: str) -> Any:
+            r, g, b, a = pal[key]
+            return AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                r / 255.0, g / 255.0, b / 255.0, a / 255.0
+            )
+
+        def fill_round(x: float, y: float, w: float, h: float, r: float, fill_k: str, border_k: Optional[str] = None) -> None:
+            rect = Foundation.NSMakeRect(x, y, w, h)
+            path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(rect, r, r)
+            nscolor(fill_k).setFill()
+            path.fill()
+            if border_k:
+                nscolor(border_k).setStroke()
+                path.setLineWidth_(1.0)
+                path.stroke()
+
+        def draw_txt(txt: str, size: float, bold: bool, color_k: str, x: float, y: float, w: float, h: float, align: int = 0) -> None:
+            font = AppKit.NSFont.boldSystemFontOfSize_(size) if bold else AppKit.NSFont.systemFontOfSize_(size)
+            para = AppKit.NSMutableParagraphStyle.alloc().init()
+            para.setAlignment_(align)
+            para.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
+            attrs = {
+                AppKit.NSFontAttributeName: font,
+                AppKit.NSForegroundColorAttributeName: nscolor(color_k),
+                AppKit.NSParagraphStyleAttributeName: para,
+            }
+            ns_str = Foundation.NSString.stringWithString_(str(txt))
+            text_h = size * 1.35
+            ty = y + max(0.0, (h - text_h) * 0.5)
+            ns_str.drawInRect_withAttributes_(Foundation.NSMakeRect(x, ty, w, text_h + 2.0), attrs)
+
+        fill_round(0.0, 0.0, float(TRAY_PANEL_WIDTH), float(TRAY_PANEL_HEIGHT), 10.0, "bg")
+
+        # Header
+        dot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(14.0, 21.0, 8.0, 8.0))
+        nscolor("accent_tok").setFill()
+        dot.fill()
+        draw_txt("Codex Token", 12.5, True, "text", 27, 11, 100, 18)
+        updated = str(self._data.get("updated_at") or "--:--:--")
+        draw_txt(f"更新 {updated}", 9.5, False, "muted", 27, 27, 120, 14)
+
+        # Range tabs
+        fill_round(176, 13, 168, 26, 7.0, "track", "card_border")
+        for key, label in TRAY_RANGES:
+            rx, ry, rw, rh = self._hits[f"range:{key}"]
+            active = self._range == key
+            if active:
+                fill_round(rx + 2, ry + 2, rw - 4, rh - 4, 5.0, "pill_active")
+            draw_txt(label, 10.5, active, "pill_active_text" if active else "subtext", rx, ry, rw, rh, AppKit.NSTextAlignmentCenter)
+
+        # KPI cards
+        summary = self._data.get("summary") if isinstance(self._data.get("summary"), Mapping) else {}
+        cost_val = summary.get("cost_usd")
+        save_val = float(summary.get("cache_savings_usd") or 0.0)
+        cost_mode = str(self._data.get("cost_mode") or "after")
+        req_cnt = int(summary.get("request_count") or 0)
+        tot_tok = int(summary.get("total_tokens") or 0)
+        in_tok = int(summary.get("input_tokens") or 0)
+        out_tok = int(summary.get("output_tokens") or 0)
+        cache_read = int(summary.get("cached_input_tokens") or 0)
+        cache_write = int(summary.get("cache_write_input_tokens") or 0)
+        cache_rate = summary.get("cache_hit_rate")
+        sources = self._data.get("sources") if isinstance(self._data.get("sources"), list) else []
+        src_req_sub = " · ".join(
+            f"{s.get('label', '')} {format_compact_count(s.get('request_count', 0))}" for s in sources[:2]
+        ) or "暂无活跃来源"
+        cost_sub = f"缓存省 {format_tray_cost(save_val)}" if save_val >= 0.001 else ("折前估算" if cost_mode == "before" else "折后估算")
+
+        cards = [
+            (12, 50, "预估费用", format_tray_cost(cost_val), cost_sub, "accent_cost"),
+            (182, 50, "请求次数", format_compact_count(req_cnt), src_req_sub, "accent_req"),
+            (12, 118, "总 Token", format_compact_tokens(tot_tok),
+             f"入 {format_compact_tokens(in_tok)} · 出 {format_compact_tokens(out_tok)}", "accent_tok"),
+            (182, 118, "缓存命中率", format_tray_cache_rate(cache_rate),
+             f"读 {format_compact_tokens(cache_read)} · 写 {format_compact_tokens(cache_write)}", "accent_cache"),
+        ]
+        for cx, cy, label, value, sub, accent in cards:
+            fill_round(cx, cy, 162, 60, 10.0, "card", "card_border")
+            cdot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(cx + 10.0, cy + 11.0, 5.0, 5.0))
+            nscolor(accent).setFill()
+            cdot.fill()
+            draw_txt(label, 10.5, False, "subtext", cx + 19, cy + 6, 130, 16)
+            draw_txt(value, 16.5, True, "text", cx + 10, cy + 21, 144, 22)
+            draw_txt(sub, 9.5, False, "muted", cx + 10, cy + 43, 144, 13)
+
+        # Trend card
+        fill_round(12, 188, 332, 148, 10.0, "card", "card_border")
+        draw_txt(TRAY_RANGE_TITLES.get(self._range, "用量趋势"), 10.5, True, "text", 22, 200, 180, 22)
+        fill_round(212, 200, 124, 22, 6.0, "track", "card_border")
+        for key, label in TRAY_METRICS:
+            mx, my, mw, mh = self._hits[f"metric:{key}"]
+            active = self._metric == key
+            if active:
+                fill_round(mx + 2, my + 2, mw - 4, mh - 4, 4.0, "pill_active")
+            draw_txt(label, 9.5, active, "pill_active_text" if active else "subtext", mx, my, mw, mh, AppKit.NSTextAlignmentCenter)
+
+        trend = self._data.get("trend") if isinstance(self._data.get("trend"), list) else []
+        values = [float(item.get(self._metric) or 0.0) for item in trend]
+        max_val = max(values) if values else 0.0
+        px0, py0, pw, ph = 22.0, 232.0, 312.0, 80.0
+        if not trend or max_val <= 0.0:
+            draw_txt("当前时间范围暂无用量记录", 10.5, False, "muted", px0, py0 + 24, pw, 24, AppKit.NSTextAlignmentCenter)
+        else:
+            draw_txt(f"峰值 {format_tray_metric_value(self._metric, max_val)}", 9.5, False, "muted", px0, py0 - 3, pw, 12, AppKit.NSTextAlignmentRight)
+            n_bars = len(trend)
+            slot = pw / max(1, n_bars)
+            bar_w = max(3.0, min(18.0, slot * 0.66))
+            usable_h = ph - 12.0
+            for idx, val in enumerate(values):
+                bx = px0 + idx * slot + (slot - bar_w) * 0.5
+                bh = max(3.0, (val / max_val) * usable_h) if val > 0.0 else 2.0
+                by = py0 + ph - bh
+                fill_round(bx, by, bar_w, bh, min(3.0, bar_w * 0.4), "bar" if val > 0.0 else "bar_zero")
+            draw_txt(str(trend[0].get("label") or ""), 9.5, False, "muted", px0, py0 + ph + 2, 70, 14)
+            if n_bars >= 2:
+                draw_txt(str(trend[-1].get("label") or ""), 9.5, False, "muted", px0 + pw - 70, py0 + ph + 2, 70, 14, AppKit.NSTextAlignmentRight)
+
+        # Sources & Top Models
+        fill_round(12, 344, 332, 60, 10.0, "card", "card_border")
+        if sources:
+            sx = 22.0
+            for s in sources[:3]:
+                sk = str(s.get("kind") or "codex")
+                dot_key = "dot_codex" if sk == "codex" else ("dot_agy" if sk == "antigravity" else "dot_hermes")
+                sdot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(sx, 357.0, 6.0, 6.0))
+                nscolor(dot_key).setFill()
+                sdot.fill()
+                draw_txt(f"{s.get('label', sk)} {format_compact_tokens(s.get('total_tokens', 0))}", 10.5, False, "text", sx + 9, 351, 94, 18)
+                sx += 106.0
+        else:
+            draw_txt("来源分布：暂无记录", 10.5, False, "muted", 22, 351, 310, 18)
+
+        top_models = self._data.get("top_models") if isinstance(self._data.get("top_models"), list) else []
+        if top_models:
+            parts = [f"{_truncate_text(str(m.get('model') or ''), 18)} ({format_compact_tokens(m.get('total_tokens', 0))})" for m in top_models[:2]]
+            draw_txt("Top 模型：" + " · ".join(parts), 9.5, False, "subtext", 22, 376, 312, 18)
+        else:
+            draw_txt("Top 模型：暂无记录", 9.5, False, "muted", 22, 376, 312, 18)
+
+        # Footer buttons
+        mem_mb = self._data.get("memory_mb")
+        if self._trim_flash_text and time.monotonic() < self._trim_flash_until:
+            trim_label = self._trim_flash_text
+        elif isinstance(mem_mb, (int, float)):
+            trim_label = f"释放内存 {mem_mb:.0f}M"
+        else:
+            trim_label = "释放内存"
+        for bid, label, is_primary in (
+            ("btn:open", "打开主窗口", True),
+            ("btn:refresh", "刷新", False),
+            ("btn:trim", trim_label, False),
+            ("btn:quit", "退出", False),
+        ):
+            bx, by, bw, bh = self._hits[bid]
+            fill_round(bx, by, bw, bh, 7.0, "btn_primary" if is_primary else "btn_sec", None if is_primary else "card_border")
+            draw_txt(label, 10.5, is_primary, "btn_primary_text" if is_primary else "text", bx, by, bw, bh, AppKit.NSTextAlignmentCenter)
 
     def start(self, summary: Dict[str, str]) -> bool:
         if self._active:
@@ -514,6 +2116,14 @@ class _CocoaTrayBackend:
 
             status_bar = AppKit.NSStatusBar.systemStatusBar()
             status_item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+            delegate_cls = _get_cocoa_delegate_class()
+            delegate = delegate_cls.alloc().initWithHandlers_({
+                "toggle_popover": self._toggle_popover,
+                "show": self._on_show,
+                "refresh": self._on_refresh,
+                "trim": self._on_trim,
+                "quit": self._on_quit,
+            })
             button = status_item.button()
             if button is not None:
                 loaded_icon = False
@@ -528,64 +2138,38 @@ class _CocoaTrayBackend:
                 if not loaded_icon:
                     button.setTitle_("CT")
                 button.setToolTip_(summary["tooltip"])
+                button.setTarget_(delegate)
+                button.setAction_("togglePopover:")
 
-            delegate_cls = _get_cocoa_delegate_class()
-            delegate = delegate_cls.alloc().initWithHandlers_({
-                "show": self._on_show,
-                "refresh": self._on_refresh,
-                "quit": self._on_quit,
-            })
+            panel_view_cls = _get_cocoa_panel_view_class()
+            panel_view = panel_view_cls.alloc().initWithController_(self)
+            vc = AppKit.NSViewController.alloc().init()
+            vc.setView_(panel_view)
+            popover = AppKit.NSPopover.alloc().init()
+            popover.setContentSize_(Foundation.NSMakeSize(float(TRAY_PANEL_WIDTH), float(TRAY_PANEL_HEIGHT)))
+            popover.setBehavior_(AppKit.NSPopoverBehaviorTransient)
+            popover.setContentViewController_(vc)
 
-            menu = AppKit.NSMenu.alloc().init()
-            menu.setAutoenablesItems_(False)
-
-            tokens_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                summary["tokens_line"], None, ""
-            )
-            tokens_item.setEnabled_(False)
-            cost_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                summary["cost_line"], None, ""
-            )
-            cost_item.setEnabled_(False)
-            cache_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                summary["cache_line"], None, ""
-            )
-            cache_item.setEnabled_(False)
-
-            open_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "打开主窗口", "openWindow:", ""
-            )
-            open_item.setTarget_(delegate)
-            refresh_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "立即刷新数据", "refreshNow:", ""
-            )
-            refresh_item.setTarget_(delegate)
-            quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "退出应用", "quitApp:", ""
-            )
-            quit_item.setTarget_(delegate)
-
-            menu.addItem_(tokens_item)
-            menu.addItem_(cost_item)
-            menu.addItem_(cache_item)
-            menu.addItem_(AppKit.NSMenuItem.separatorItem())
-            menu.addItem_(open_item)
-            menu.addItem_(refresh_item)
-            menu.addItem_(AppKit.NSMenuItem.separatorItem())
-            menu.addItem_(quit_item)
-
-            status_item.setMenu_(menu)
             self._status_item = status_item
             self._delegate = delegate
-            self._tokens_item = tokens_item
-            self._cost_item = cost_item
-            self._cache_item = cache_item
+            self._popover = popover
+            self._panel_view = panel_view
             self._active = True
 
-        ok = self._dispatch(_create)
-        if ok:
-            self._active = True
-        return ok
+        done = threading.Event()
+
+        def _create_wrapper() -> None:
+            try:
+                _create()
+            except Exception:
+                self._active = False
+            finally:
+                done.set()
+
+        if not self._dispatch(_create_wrapper):
+            return False
+        done.wait(2.0)
+        return bool(self._active)
 
     def update(self, summary: Dict[str, str]) -> None:
         if not self._active:
@@ -597,12 +2181,8 @@ class _CocoaTrayBackend:
             button = self._status_item.button()
             if button is not None:
                 button.setToolTip_(summary["tooltip"])
-            if self._tokens_item is not None:
-                self._tokens_item.setTitle_(summary["tokens_line"])
-            if self._cost_item is not None:
-                self._cost_item.setTitle_(summary["cost_line"])
-            if self._cache_item is not None:
-                self._cache_item.setTitle_(summary["cache_line"])
+            if self._popover is not None and self._popover.isShown():
+                self._refresh_popover_async()
 
         self._dispatch(_apply)
 
@@ -611,6 +2191,8 @@ class _CocoaTrayBackend:
             try:
                 import AppKit
 
+                if self._popover is not None and self._popover.isShown():
+                    self._popover.performClose_(None)
                 AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
             except Exception:
                 pass
@@ -621,6 +2203,13 @@ class _CocoaTrayBackend:
         self._active = False
 
         def _dispose() -> None:
+            if self._popover is not None:
+                try:
+                    self._popover.performClose_(None)
+                except Exception:
+                    pass
+                self._popover = None
+            self._panel_view = None
             if self._status_item is not None:
                 try:
                     import AppKit
@@ -630,15 +2219,16 @@ class _CocoaTrayBackend:
                     pass
                 self._status_item = None
             self._delegate = None
-            self._tokens_item = None
-            self._cost_item = None
-            self._cache_item = None
 
         self._dispatch(_dispose)
 
 
+# ---------------------------------------------------------------------------
+# Tray Lifecycle & Memory-Aware Window Controller
+# ---------------------------------------------------------------------------
+
 class DesktopTrayController:
-    """Manage close-to-tray lifecycle, native tray icon, and today usage summary."""
+    """Manage close-to-tray lifecycle, CC Switch-style tray panel, and hide-time memory reclaim."""
 
     def __init__(
         self,
@@ -646,8 +2236,10 @@ class DesktopTrayController:
         *,
         enabled: bool = False,
         cost_mode_getter: Optional[Callable[[], str]] = None,
+        theme_getter: Optional[Callable[[], str]] = None,
         icon_candidates: tuple[Path, ...] = (),
         refresh_interval: float = 30.0,
+        suspend_delay: float = 1.5,
     ) -> None:
         self._runtime = runtime
         self._window: Any = None
@@ -655,8 +2247,13 @@ class DesktopTrayController:
         self._quitting = False
         self._backend: Any = None
         self._cost_mode_getter = cost_mode_getter or (lambda: "after")
+        self._theme_getter = theme_getter or (lambda: "dark")
         self._icon_candidates = icon_candidates
         self._refresh_interval = max(5.0, float(refresh_interval))
+        self._suspend_delay = max(0.0, float(suspend_delay))
+        self._suspend_timer: Optional[threading.Timer] = None
+        self._hidden = False
+        self._visibility_seq = 0
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
@@ -674,13 +2271,61 @@ class DesktopTrayController:
     def active(self) -> bool:
         return self._backend is not None and bool(getattr(self._backend, "_active", False))
 
+    def _current_cost_mode(self) -> str:
+        try:
+            mode = self._cost_mode_getter()
+            return mode if mode in ("before", "after") else "after"
+        except Exception:
+            return "after"
+
+    def _current_theme(self) -> str:
+        try:
+            theme = self._theme_getter()
+            return theme if theme in ("light", "dark") else "dark"
+        except Exception:
+            return "dark"
+
+    def load_panel_data(self, range_key: str = "today") -> Dict[str, Any]:
+        db = getattr(self._runtime, "database", None)
+        if db is None:
+            return {}
+        mode = self._current_cost_mode()
+        if hasattr(db, "tray_panel_data"):
+            return db.tray_panel_data(range_key, cost_mode=mode)
+        # Fallback for minimal mock databases in tests
+        payload = db.dashboard(1) if hasattr(db, "dashboard") else {}
+        summary = payload.get("summary") if isinstance(payload, Mapping) else {}
+        return {
+            "range": range_key,
+            "cost_mode": mode,
+            "updated_at": time.strftime("%H:%M:%S"),
+            "memory_mb": None,
+            "summary": dict(summary or {}),
+            "sources": [],
+            "top_models": [],
+            "trend": [],
+        }
+
+    def trim_memory_now(self, *, aggressive: bool = True) -> Dict[str, Any]:
+        db = getattr(self._runtime, "database", None)
+        return trim_process_memory(
+            db,
+            self._window,
+            aggressive=aggressive,
+            lower_webview=self._hidden,
+            trim_children=True,
+        )
+
     def _create_backend(self, window: Any) -> Any:
         if sys.platform == "win32":
             return _WinFormsTrayBackend(
                 window,
                 on_show=self.show_window,
                 on_refresh=self.refresh_now,
+                on_trim=lambda: self.trim_memory_now(aggressive=True),
                 on_quit=self.quit_app,
+                panel_data_loader=self.load_panel_data,
+                theme_getter=self._current_theme,
                 icon_candidates=self._icon_candidates,
             )
         if sys.platform == "darwin":
@@ -688,7 +2333,10 @@ class DesktopTrayController:
                 window,
                 on_show=self.show_window,
                 on_refresh=self.refresh_now,
+                on_trim=lambda: self.trim_memory_now(aggressive=True),
                 on_quit=self.quit_app,
+                panel_data_loader=self.load_panel_data,
+                theme_getter=self._current_theme,
                 icon_candidates=self._icon_candidates,
             )
         return None
@@ -699,11 +2347,7 @@ class DesktopTrayController:
             self._backend = self._create_backend(window)
 
     def _current_summary(self) -> Dict[str, str]:
-        try:
-            mode = self._cost_mode_getter() or "after"
-        except Exception:
-            mode = "after"
-        return build_tray_summary(self._runtime.database, cost_mode=mode)
+        return build_tray_summary(self._runtime.database, cost_mode=self._current_cost_mode())
 
     def _ensure_poller(self) -> None:
         if self._poll_thread is not None and self._poll_thread.is_alive():
@@ -724,6 +2368,69 @@ class DesktopTrayController:
                 break
             if self._enabled and self.active:
                 self.update_summary()
+
+    def _cancel_suspend_timer(self) -> None:
+        with self._lock:
+            timer = self._suspend_timer
+            self._suspend_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _schedule_hidden_suspend(self, expected_seq: int) -> None:
+        self._cancel_suspend_timer()
+        if self._quitting or not self._hidden:
+            return
+
+        def _still_valid() -> bool:
+            with self._lock:
+                return self._hidden and not self._quitting and self._visibility_seq == expected_seq
+
+        def _do_suspend() -> None:
+            with self._lock:
+                self._suspend_timer = None
+                if not self._hidden or self._quitting or self._visibility_seq != expected_seq:
+                    return
+                window = self._window
+            hibernated = (
+                hibernate_webview(window, should_proceed=_still_valid)
+                if sys.platform == "win32"
+                else False
+            )
+            if not _still_valid():
+                return
+            if hibernated:
+                # Allow msedgewebview2.exe child processes to exit cleanly before trimming.
+                time.sleep(0.6)
+                if not _still_valid():
+                    return
+                trim_process_memory(
+                    getattr(self._runtime, "database", None),
+                    window,
+                    aggressive=True,
+                    lower_webview=False,
+                    trim_children=True,
+                )
+            else:
+                suspend_webview(window)
+                trim_process_memory(
+                    getattr(self._runtime, "database", None),
+                    window,
+                    aggressive=True,
+                    lower_webview=True,
+                    trim_children=True,
+                )
+
+        if self._suspend_delay <= 0:
+            _do_suspend()
+            return
+        timer = threading.Timer(self._suspend_delay, _do_suspend)
+        timer.daemon = True
+        with self._lock:
+            self._suspend_timer = timer
+        timer.start()
 
     def start(self) -> bool:
         with self._lock:
@@ -771,10 +2478,35 @@ class DesktopTrayController:
         self.prepare_exit()
         return None
 
+    def on_window_minimized(self) -> None:
+        """Hint lower memory footprint when the user minimizes the main window."""
+        set_webview_memory_low(self._window, True)
+        threading.Thread(
+            target=lambda: trim_process_memory(
+                getattr(self._runtime, "database", None),
+                self._window,
+                aggressive=False,
+                lower_webview=True,
+            ),
+            name="codex-token-minimize-trim",
+            daemon=True,
+        ).start()
+
+    def on_window_restored(self) -> None:
+        """Restore normal WebView2 memory target when the window is un-minimized."""
+        self._cancel_suspend_timer()
+        resume_webview(self._window)
+
     def show_window(self) -> None:
+        with self._lock:
+            self._hidden = False
+            self._visibility_seq += 1
+        self._cancel_suspend_timer()
         window = self._window
         if window is None:
             return
+        if not restore_hibernated_webview(window):
+            resume_webview(window)
         try:
             window.show()
         except Exception:
@@ -790,6 +2522,10 @@ class DesktopTrayController:
                 pass
 
     def hide_window(self) -> None:
+        with self._lock:
+            self._hidden = True
+            self._visibility_seq += 1
+            seq = self._visibility_seq
         window = self._window
         if window is None:
             return
@@ -797,6 +2533,8 @@ class DesktopTrayController:
             window.hide()
         except Exception:
             pass
+        set_webview_memory_low(window, True)
+        self._schedule_hidden_suspend(seq)
 
     def refresh_now(self) -> None:
         def _worker() -> None:
@@ -809,8 +2547,11 @@ class DesktopTrayController:
         threading.Thread(target=_worker, name="codex-token-tray-refresh", daemon=True).start()
 
     def prepare_exit(self) -> None:
+        self._cancel_suspend_timer()
         with self._lock:
             self._quitting = True
+            self._hidden = False
+            self._visibility_seq += 1
             self._stop_event.set()
             self._wake_event.set()
             if self._backend is not None:

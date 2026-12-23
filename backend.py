@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import csv
 import datetime as _dt
+import gc
 import gzip
 import hashlib
 import ipaddress
@@ -1583,7 +1584,7 @@ class DashboardDB:
         self._closed = False
         self._writer_closed = False
         self._max_readers = 8
-        self._max_idle_readers = 8
+        self._max_idle_readers = 1
         self._readers_all: set[sqlite3.Connection] = set()
         self._db_generation = 0
         self._context_cache: Dict[Tuple[str, str, str], int] = {}
@@ -1605,7 +1606,8 @@ class DashboardDB:
                 self._connection.execute("PRAGMA journal_mode=WAL")
                 self._connection.execute("PRAGMA synchronous=FULL")
                 self._connection.execute("PRAGMA temp_store=MEMORY")
-                self._connection.execute("PRAGMA cache_size=-16000")
+                self._connection.execute("PRAGMA cache_size=-4000")
+                self._connection.execute("PRAGMA mmap_size=0")
                 self._create_schema()
             except Exception:
                 self._connection.close()
@@ -1682,7 +1684,8 @@ class DashboardDB:
         reader.row_factory = sqlite3.Row
         reader.create_function("canonical_model", 1, canonical_model)
         reader.execute("PRAGMA temp_store=MEMORY")
-        reader.execute("PRAGMA cache_size=-16000")
+        reader.execute("PRAGMA cache_size=-2000")
+        reader.execute("PRAGMA mmap_size=0")
         return reader
 
     def _finish_closing_readers(self, handles: Sequence[sqlite3.Connection]) -> None:
@@ -1806,7 +1809,7 @@ class DashboardDB:
                 self._active_readers -= 1
                 if (not broken and not self._closed and self._readers_draining == 0
                         and gen == self._db_generation
-                        and len(self._idle_readers) < self._max_readers):
+                        and len(self._idle_readers) < self._max_idle_readers):
                     self._idle_readers.append((gen, reader))
                     self._reader_cond.notify_all()
                 else:
@@ -1843,6 +1846,273 @@ class DashboardDB:
     def _close_readers(self) -> None:
         with self._suspend_readers():
             pass
+
+    def _close_idle_readers(self) -> int:
+        """Close currently idle pooled WAL readers without blocking active queries."""
+        with self._reader_cond:
+            if not self._idle_readers:
+                return 0
+            idle = [conn for _, conn in self._idle_readers]
+            self._idle_readers.clear()
+            self._closing_readers += len(idle)
+        self._finish_closing_readers(idle)
+        return len(idle)
+
+    @staticmethod
+    def _process_memory_info() -> Dict[str, Optional[int]]:
+        """Read current process Working Set and Private bytes using stdlib only."""
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", ctypes.c_uint32),
+                        ("PageFaultCount", ctypes.c_uint32),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                        ("PrivateUsage", ctypes.c_size_t),
+                    ]
+
+                counters = _PROCESS_MEMORY_COUNTERS_EX()
+                counters.cb = ctypes.sizeof(counters)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+                handle = kernel32.GetCurrentProcess()
+                get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+                if get_mem is None:
+                    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                    get_mem = psapi.GetProcessMemoryInfo
+                get_mem.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+                get_mem.restype = ctypes.c_int
+                if get_mem(handle, ctypes.byref(counters), counters.cb):
+                    return {
+                        "working_set_bytes": int(counters.WorkingSetSize),
+                        "private_bytes": int(counters.PrivateUsage),
+                    }
+            except Exception:
+                return {"working_set_bytes": None, "private_bytes": None}
+        try:
+            import resource
+
+            rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            rss_bytes = rss if sys.platform == "darwin" else rss * 1024
+            return {"working_set_bytes": rss_bytes, "private_bytes": None}
+        except Exception:
+            return {"working_set_bytes": None, "private_bytes": None}
+
+    @classmethod
+    def _process_memory_bytes(cls) -> Optional[int]:
+        """Read current process Working Set (Windows) or RSS (POSIX) using stdlib only."""
+        return cls._process_memory_info()["working_set_bytes"]
+
+    def memory_stats(self) -> Dict[str, Any]:
+        info = self._process_memory_info()
+        rss = info["working_set_bytes"]
+        priv = info["private_bytes"]
+        with self._reader_cond:
+            idle_readers = len(self._idle_readers)
+            active_readers = self._active_readers
+            total_readers = len(self._readers_all)
+        with self._query_lock:
+            dash_cache = len(self._dashboard_cache)
+        with self._lock:
+            append_cache = len(self._append_cache)
+            sync_previews = len(self._pricing_sync_previews)
+        return {
+            "working_set_bytes": rss,
+            "working_set_mb": round(rss / (1024 * 1024), 1) if rss is not None else None,
+            "private_bytes": priv,
+            "private_mb": round(priv / (1024 * 1024), 1) if priv is not None else None,
+            "idle_readers": idle_readers,
+            "active_readers": active_readers,
+            "total_readers": total_readers,
+            "dashboard_cache_entries": dash_cache,
+            "append_cache_entries": append_cache,
+            "pricing_sync_previews": sync_previews,
+        }
+
+    def trim_memory(self, *, aggressive: bool = False) -> Dict[str, Any]:
+        """Release SQLite page caches, idle readers, and transient Python caches."""
+        before = self.memory_stats()
+        closed_readers = self._close_idle_readers()
+        with self._query_lock:
+            if aggressive:
+                self._dashboard_cache.clear()
+            else:
+                while len(self._dashboard_cache) > 2:
+                    self._dashboard_cache.pop(next(iter(self._dashboard_cache)), None)
+        with self._lock:
+            if aggressive:
+                self._invalidate_append_cache()
+            # Never invalidate active pricing-sync preview tokens during memory trims;
+            # only expire tokens past their 900s TTL so user confirmations keep working.
+            now_ts = time.monotonic()
+            for token in [k for k, v in self._pricing_sync_previews.items() if now_ts - v["created_mono"] > 900]:
+                self._pricing_sync_previews.pop(token, None)
+            if not self._writer_closed:
+                try:
+                    self._connection.execute("PRAGMA shrink_memory")
+                except sqlite3.Error:
+                    pass
+        if aggressive:
+            gc.collect()
+        after = self.memory_stats()
+        return {
+            "ok": True,
+            "closed_readers": closed_readers,
+            "before": before,
+            "after": after,
+        }
+
+    def tray_panel_data(self, range_key: str = "today", *, cost_mode: str = "after") -> Dict[str, Any]:
+        """Build a compact, CC-Switch-style real-time snapshot for the native tray popup panel."""
+        range_map = {"today": 1, "7d": 7, "30d": 30, "all": 0}
+        rk = range_key if range_key in range_map else "today"
+        days = range_map[rk]
+        payload = self.dashboard(days)
+        summary = payload.get("summary") or {}
+        cost_key = "cost_before_discount_usd" if cost_mode == "before" else "cost_after_discount_usd"
+        save_key = "cache_savings_before_discount_usd" if cost_mode == "before" else "cache_savings_after_discount_usd"
+
+        def _pick_cost(obj: Mapping[str, Any]) -> float:
+            val = obj.get(cost_key)
+            if val is None:
+                val = obj.get("estimated_cost_usd")
+            try:
+                return float(val or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        # Build trend buckets: hourly for "today", daily for 7d/30d/all (bucketed to <= 24 bars).
+        trend: List[Dict[str, Any]] = []
+        if rk == "today":
+            today_str = self._local_now().date().isoformat()
+            by_hour: Dict[int, Dict[str, Any]] = {
+                h: {"key": f"{h:02d}:00", "label": f"{h:02d}:00", "tokens": 0, "requests": 0, "cost": 0.0}
+                for h in range(24)
+            }
+            for row in payload.get("hourly_activity") or ():
+                if row.get("date") != today_str:
+                    continue
+                try:
+                    hour = int(row.get("hour"))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= hour <= 23:
+                    slot = by_hour[hour]
+                    slot["tokens"] += int(row.get("total_tokens") or 0)
+                    slot["requests"] += int(row.get("request_count") or 0)
+                    slot["cost"] += _pick_cost(row)
+            # Trim trailing empty hours after current local hour for a cleaner chart.
+            cur_hour = self._local_now().hour
+            max_h = max(cur_hour, max((h for h, v in by_hour.items() if v["tokens"] > 0), default=cur_hour))
+            trend = [by_hour[h] for h in range(max_h + 1)]
+        else:
+            daily_rows = sorted(
+                payload.get("daily_activity") or (),
+                key=lambda item: str(item.get("date") or ""),
+            )
+            raw_points = [
+                {
+                    "key": str(row.get("date") or ""),
+                    "label": str(row.get("date") or "")[5:],
+                    "tokens": int(row.get("total_tokens") or 0),
+                    "requests": int(row.get("request_count") or 0),
+                    "cost": _pick_cost(row),
+                }
+                for row in daily_rows
+                if row.get("date")
+            ]
+            max_bars = 24
+            if len(raw_points) > max_bars:
+                chunk_size = math.ceil(len(raw_points) / max_bars)
+                for idx in range(0, len(raw_points), chunk_size):
+                    chunk = raw_points[idx:idx + chunk_size]
+                    trend.append({
+                        "key": f"{chunk[0]['key']}~{chunk[-1]['key']}",
+                        "label": chunk[0]["label"],
+                        "tokens": sum(p["tokens"] for p in chunk),
+                        "requests": sum(p["requests"] for p in chunk),
+                        "cost": sum(p["cost"] for p in chunk),
+                    })
+            else:
+                trend = raw_points
+
+        # Single-pass per-source and top-model aggregation from daily_model_usage
+        source_labels = {"codex": "Codex", "antigravity": "AGY", "hermes": "Hermes"}
+        source_buckets: Dict[str, Dict[str, Any]] = {}
+        model_buckets: Dict[str, Dict[str, Any]] = {}
+        for item in payload.get("daily_model_usage") or ():
+            sk = str(item.get("source_kind") or "codex")
+            req_cnt = int(item.get("request_count") or 0)
+            tok_cnt = int(item.get("total_tokens") or 0)
+            cost_val = _pick_cost(item)
+            if sk in source_labels:
+                sb = source_buckets.get(sk)
+                if sb is None:
+                    sb = source_buckets[sk] = {
+                        "kind": sk,
+                        "label": source_labels[sk],
+                        "request_count": 0,
+                        "total_tokens": 0,
+                        "cost_usd": 0.0,
+                    }
+                sb["request_count"] += req_cnt
+                sb["total_tokens"] += tok_cnt
+                sb["cost_usd"] += cost_val
+            model_name = str(item.get("model") or "unknown")
+            mb = model_buckets.get(model_name)
+            if mb is None:
+                mb = model_buckets[model_name] = {
+                    "model": model_name,
+                    "total_tokens": 0,
+                    "request_count": 0,
+                    "cost_usd": 0.0,
+                }
+            mb["total_tokens"] += tok_cnt
+            mb["request_count"] += req_cnt
+            mb["cost_usd"] += cost_val
+
+        sources = [
+            source_buckets[sk]
+            for sk in ("codex", "antigravity", "hermes")
+            if sk in source_buckets and (source_buckets[sk]["request_count"] > 0 or source_buckets[sk]["total_tokens"] > 0)
+        ]
+        top_models = sorted(
+            model_buckets.values(),
+            key=lambda x: (int(x["total_tokens"]), float(x["cost_usd"])),
+            reverse=True,
+        )[:3]
+
+        mem = self.memory_stats()
+        return {
+            "range": rk,
+            "cost_mode": cost_mode,
+            "updated_at": self._local_now().strftime("%H:%M:%S"),
+            "memory_mb": mem.get("working_set_mb"),
+            "summary": {
+                "total_tokens": int(summary.get("total_tokens") or 0),
+                "input_tokens": int(summary.get("input_tokens") or 0),
+                "fresh_input_tokens": int(summary.get("fresh_input_tokens") or 0),
+                "output_tokens": int(summary.get("output_tokens") or 0),
+                "cached_input_tokens": int(summary.get("cached_input_tokens") or 0),
+                "cache_write_input_tokens": int(summary.get("cache_write_input_tokens") or 0),
+                "request_count": int(summary.get("request_count") or 0),
+                "cost_usd": _pick_cost(summary),
+                "cache_savings_usd": float(summary.get(save_key) or 0.0),
+                "cache_hit_rate": summary.get("cache_hit_rate"),
+            },
+            "sources": sources,
+            "top_models": top_models,
+            "trend": trend,
+        }
 
     def close(self) -> None:
         with self._scan_lock, self._lock:
@@ -3366,6 +3636,15 @@ class DashboardDB:
                 else:
                     self._scan_hermes(result)
                     self._scan_antigravity(result)
+                if result.files_scanned > 0:
+                    self._close_idle_readers()
+                    with self._lock:
+                        if not self._writer_closed:
+                            try:
+                                self._connection.execute("PRAGMA shrink_memory")
+                            except sqlite3.Error:
+                                pass
+                    gc.collect()
                 return result
             except Exception:
                 with self._lock:
@@ -4837,7 +5116,7 @@ class DashboardDB:
             expired = [k for k, v in self._pricing_sync_previews.items() if now_ts - v["created_mono"] > 900]
             for k in expired:
                 self._pricing_sync_previews.pop(k, None)
-            while len(self._pricing_sync_previews) >= 8:
+            while len(self._pricing_sync_previews) >= 2:
                 oldest = min(self._pricing_sync_previews, key=lambda k: self._pricing_sync_previews[k]["created_mono"])
                 self._pricing_sync_previews.pop(oldest, None)
             self._pricing_sync_previews[token] = {
@@ -5395,12 +5674,16 @@ class DashboardDB:
             key = (self._data_version, self._local_now().date().isoformat(),
                    days, provider, workspace, model, start_date, end_date, bool(compare), source_kind,
                    repr(self.catalog.__dict__), repr(getattr(self.pricing, "rules", [])))
-            if key not in self._dashboard_cache:
-                if len(self._dashboard_cache) >= 16:
-                    self._dashboard_cache.clear()
-                self._dashboard_cache[key] = self._build_dashboard(
-                    days, provider, workspace, model, start_date, end_date, bool(compare), source_kind)
-                self._dashboard_cache[key]["data_version"] = key[0]
+            if key in self._dashboard_cache:
+                # Promote on hit for true bounded LRU eviction.
+                value = self._dashboard_cache.pop(key)
+                self._dashboard_cache[key] = value
+                return value
+            while len(self._dashboard_cache) >= 2:
+                self._dashboard_cache.pop(next(iter(self._dashboard_cache)), None)
+            self._dashboard_cache[key] = self._build_dashboard(
+                days, provider, workspace, model, start_date, end_date, bool(compare), source_kind)
+            self._dashboard_cache[key]["data_version"] = key[0]
             return self._dashboard_cache[key]
 
     def _build_dashboard(
@@ -5742,6 +6025,12 @@ class DashboardDB:
         candidates = rows if not range_start else (
             self._fetch_rows(0, provider, workspace, model, source_kind='hermes')
             if source_kind not in ('codex', 'antigravity') else [])
+        has_antigravity = any(
+            (r[13] if is_tuples else r["source_kind"]) == "antigravity"
+            for r in rows
+        )
+        del rows
+        del available
         for row in candidates:
             if not self._hermes_undated(row):
                 continue
@@ -5761,6 +6050,8 @@ class DashboardDB:
             'message': ('Hermes 有跨日累计记录，无法精确拆分每日用量；按日图表不计入这些记录。'
                         + (' 当前范围仅显示可确认用量，实际用量未完整。' if summary_incomplete else ' 累计总量保留，明细标为“未分日”。')) if uncertain else '',
         }
+        del candidates
+        del uncertain
         comparison = None
         if compare and effective_start and effective_end:
             current_start = self._parse_local_date(effective_start)
@@ -5776,10 +6067,6 @@ class DashboardDB:
                 "end_date": previous_end.isoformat(),
             }
 
-        has_antigravity = any(
-            (r[13] if is_tuples else r["source_kind"]) == "antigravity"
-            for r in rows
-        )
         if source_kind == 'hermes':
             req_scope = 'not_applicable'
             req_reason = '不适用：Hermes 聚合用量未提供请求边界、速度、TTFT、上下文窗口及父子代理关系。'

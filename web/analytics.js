@@ -12,8 +12,10 @@
     dashboard: null,
     requests: { data: [], total: 0, page: 1, page_size: 30 },
     tasks: [],
-    sessions: [], sessionPage: 1, sessionThread: '', sessionSourceKind: '', sessionSourceIdentity: '', sessionLoadId: 0, sessionController: null, sessionsError: '', sessionsLoading: false, sessionOmitted: 0,
+    sessions: [], sessionPage: 1, sessionThread: '', sessionSourceKind: '', sessionSourceIdentity: '', sessionLoadId: 0, sessionController: null, sessionsError: '', sessionsLoading: false, sessionOmitted: 0, sessionsLoadedKey: '', sessionPendingKey: '',
     diagnostics: null,
+    diagnosticsLoaded: false,
+    pricingLoaded: false,
     pricingRules: [],
     catalog: {},
     selectedCatalogModel: null,
@@ -461,6 +463,22 @@
     return number(value);
   }
 
+  const isViewVisible = id => {
+    const el = $(id);
+    return Boolean(el && !el.hidden);
+  };
+  const isPanelVisible = (viewId, panelId) => isViewVisible(viewId) && isViewVisible(panelId);
+
+  function requestsQueryUrl() {
+    return fullQuery('/api/requests', { page: state.requestPage, page_size: state.requestPageSize, sort: $('#requestSort').value, ...(state.sessionThread ? { thread_key: state.sessionThread, ...(state.sessionSourceKind ? { source_kind: state.sessionSourceKind } : {}), ...(state.sessionSourceIdentity ? { source_identity: state.sessionSourceIdentity } : {}) } : {}), cost_mode: requestCostMode() });
+  }
+  function tasksQueryUrl() {
+    return fullQuery('/api/tasks');
+  }
+  function sessionsQueryUrl() {
+    return fullQuery('/api/sessions');
+  }
+
   async function loadQueryData(force = false) {
     if (!window.CodexDashboard) return;
     const snapshot = window.CodexDashboard.getState();
@@ -470,7 +488,6 @@
     const version = `${revision}|${state.dashboard && state.dashboard.localDate || ''}`;
     const filterChanged = key !== state.queryKey;
     const versionChanged = version !== state.queryVersion;
-    if (!force && !filterChanged && !versionChanged && !state.requestsError && !state.tasksError && !state.sessionsError) return;
     state.queryKey = key;
     state.queryVersion = version;
     if (filterChanged) {
@@ -480,14 +497,36 @@
       state.tasks = [];
       state.requestLoadedKey = '';
       state.taskLoadedKey = '';
+      state.sessionsLoadedKey = '';
     }
-    // Each loader commits as soon as its own response arrives. A slow task
-    // aggregation must not delay a fresh page of request records.
-    await Promise.allSettled([loadRequestPage({ force }), loadTasks({ force }), loadSessions()]);
+    const wantRequests = force === 'requests' || isPanelVisible('#view-usage', '#requestsPanel');
+    const wantTasks = isPanelVisible('#view-usage', '#tasksPanel');
+    const wantSessions = isPanelVisible('#view-usage', '#sessionsPanel');
+    if (versionChanged) {
+      // Invalidate hidden tabs' stale caches when backend data_version advances.
+      if (!wantRequests) state.requestLoadedKey = '';
+      if (!wantTasks) state.taskLoadedKey = '';
+      if (!wantSessions) state.sessionsLoadedKey = '';
+    }
+    const reqKey = `${version}|${requestsQueryUrl()}`;
+    const taskKey = `${version}|${tasksQueryUrl()}`;
+    const sessKey = `${version}|${sessionsQueryUrl()}`;
+    const anyError = Boolean(state.requestsError || state.tasksError || state.sessionsError);
+    const tasksToRun = [];
+    if (wantRequests && (force || state.requestsError || (state.requestLoadedKey !== reqKey && !(state.requestPromise && state.requestPendingKey === reqKey)))) {
+      tasksToRun.push(loadRequestPage({ force: Boolean(force) }));
+    }
+    if (wantTasks && (force || state.tasksError || (state.taskLoadedKey !== taskKey && !(state.taskPromise && state.taskPendingKey === taskKey)))) {
+      tasksToRun.push(loadTasks({ force: Boolean(force) }));
+    }
+    if (wantSessions && (force || anyError || (state.sessionsLoadedKey !== sessKey && !(state.sessionController && state.sessionPendingKey === sessKey)))) {
+      tasksToRun.push(loadSessions());
+    }
+    if (tasksToRun.length) await Promise.allSettled(tasksToRun);
   }
 
   function loadRequestPage(options = {}) {
-    const url = fullQuery('/api/requests', { page: state.requestPage, page_size: state.requestPageSize, sort: $('#requestSort').value, ...(state.sessionThread ? { thread_key: state.sessionThread, ...(state.sessionSourceKind ? { source_kind: state.sessionSourceKind } : {}), ...(state.sessionSourceIdentity ? { source_identity: state.sessionSourceIdentity } : {}) } : {}), cost_mode: requestCostMode() });
+    const url = requestsQueryUrl();
     const key = `${state.queryVersion}|${url}`;
     if (state.requestPromise && key === state.requestPendingKey) return state.requestPromise;
     if (!options.force && !state.requestPromise && key === state.requestLoadedKey && !state.requestsError) return Promise.resolve();
@@ -532,7 +571,7 @@
   }
 
   function loadTasks(options = {}) {
-    const url = fullQuery('/api/tasks');
+    const url = tasksQueryUrl();
     const key = `${state.queryVersion}|${url}`;
     if (state.taskPromise && key === state.taskPendingKey) return state.taskPromise;
     if (!options.force && !state.taskPromise && key === state.taskLoadedKey && !state.tasksError) return Promise.resolve();
@@ -569,17 +608,21 @@
 
   async function loadSessions() {
     if (state.sessionController) state.sessionController.abort();
+    const url = sessionsQueryUrl();
+    const key = `${state.queryVersion}|${url}`;
     const controller = new AbortController();
     const id = ++state.sessionLoadId;
     state.sessionController = controller;
+    state.sessionPendingKey = key;
     state.sessionsLoading = true;
     state.sessionsError = '';
     renderSessions();
     try {
-      const payload = await readJson(fullQuery('/api/sessions'), { signal: controller.signal });
+      const payload = await readJson(url, { signal: controller.signal });
       if (id !== state.sessionLoadId) return;
       state.sessions = Array.isArray(payload.data) ? payload.data : [];
       state.sessionOmitted = numeric(payload.omitted_request_count);
+      state.sessionsLoadedKey = key;
     } catch (error) {
       if (id !== state.sessionLoadId || error.name === 'AbortError') return;
       state.sessionsError = error.message || '网络请求失败';
@@ -587,6 +630,7 @@
       if (id === state.sessionLoadId) {
         state.sessionsLoading = false;
         state.sessionController = null;
+        state.sessionPendingKey = '';
         renderSessions();
       }
     }
@@ -1022,6 +1066,7 @@
       state.pricingRules = Array.isArray(payload.rules) ? payload.rules : [];
       state.catalog = payload.catalog && typeof payload.catalog === 'object' ? payload.catalog : payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : {};
       state.pricingSync = payload.sync && typeof payload.sync === 'object' ? payload.sync : null;
+      state.pricingLoaded = true;
       renderPricing();
       renderPricingSync();
       showStatus($('#pricingStatus'), '');
@@ -1510,24 +1555,74 @@
       state.dashboard = event.detail && event.detail.data || null;
       state.snapshot = event.detail && event.detail.state || (window.CodexDashboard && window.CodexDashboard.getState());
       if (!$('#pricingRuleDialog').open) refreshPricingProviderOptions();
-      bindCostMode(); updateDateInputs(state.snapshot); renderComparison(state.dashboard); renderCacheMetrics(state.dashboard); renderTtft(state.dashboard); renderTrend(); renderTasks(); renderSessions();
+      bindCostMode(); updateDateInputs(state.snapshot); renderComparison(state.dashboard); renderCacheMetrics(state.dashboard); renderTtft(state.dashboard); renderTrend();
+      if (isPanelVisible('#view-usage', '#tasksPanel')) renderTasks();
+      if (isPanelVisible('#view-usage', '#sessionsPanel')) renderSessions();
       loadQueryData(Boolean(event.detail && event.detail.refreshQueries));
     });
-    window.addEventListener('codex-dashboard:cost-mode', () => { bindCostMode(); renderComparison(state.dashboard); renderCacheMetrics(state.dashboard); renderTrend(); renderRequests(); renderTasks(); renderSessions(); if ($('#requestSort').value === 'cost_desc') loadRequestPage(); });
+    window.addEventListener('codex-dashboard:view-change', event => {
+      const detail = event.detail || {};
+      if (detail.previousView === 'usage' && detail.view !== 'usage') {
+        // Cancel in-flight usage queries so late responses cannot repopulate cleared DOM.
+        state.requestLoadId += 1;
+        state.taskLoadId += 1;
+        state.sessionLoadId += 1;
+        if (state.requestController) { state.requestController.abort(); state.requestController = null; }
+        if (state.taskController) { state.taskController.abort(); state.taskController = null; }
+        if (state.sessionController) { state.sessionController.abort(); state.sessionController = null; }
+        state.requestPromise = null;
+        state.taskPromise = null;
+        state.requestPendingKey = '';
+        state.taskPendingKey = '';
+        state.sessionPendingKey = '';
+        state.requestsLoading = false;
+        state.tasksLoading = false;
+        state.sessionsLoading = false;
+        state.requests = { data: [], total: 0, page: 1, page_size: state.requestPageSize };
+        state.tasks = [];
+        state.sessions = [];
+        state.requestLoadedKey = '';
+        state.taskLoadedKey = '';
+        state.sessionsLoadedKey = '';
+        ['#requestsTable tbody', '#tasksTable tbody', '#sessionsTable tbody', '#dailyUsageTable tbody'].forEach(sel => {
+          const el = $(sel);
+          if (el) el.innerHTML = '';
+        });
+      }
+      if (detail.view === 'usage') {
+        void loadQueryData();
+      } else if (detail.view === 'pricing') {
+        if (isPanelVisible('#view-pricing', '#pricingPanel') && !state.pricingLoaded) void loadPricing();
+        if (isPanelVisible('#view-pricing', '#diagnosticsPanel') && !state.diagnosticsLoaded) {
+          state.diagnosticsLoaded = true;
+          void fetchDiagnostics();
+        }
+      }
+    });
+    window.addEventListener('codex-dashboard:cost-mode', () => {
+      bindCostMode(); renderComparison(state.dashboard); renderCacheMetrics(state.dashboard); renderTrend();
+      if (isPanelVisible('#view-usage', '#requestsPanel')) { renderRequests(); if ($('#requestSort').value === 'cost_desc') loadRequestPage(); }
+      if (isPanelVisible('#view-usage', '#tasksPanel')) renderTasks();
+      if (isPanelVisible('#view-usage', '#sessionsPanel')) renderSessions();
+    });
     window.addEventListener('codex-dashboard:resize-charts', () => {
-      if (state.dashboard && !$('#view-overview').hidden) renderTrend();
+      if (state.dashboard && isViewVisible('#view-overview')) renderTrend();
     });
   }
 
   function initialize() {
     bindEvents();
     bindCostMode();
-    loadPricing();
-    fetchDiagnostics();
+    if (isPanelVisible('#view-pricing', '#pricingPanel')) void loadPricing();
+    if (isPanelVisible('#view-pricing', '#diagnosticsPanel')) {
+      state.diagnosticsLoaded = true;
+      void fetchDiagnostics();
+    }
     if (window.CodexDashboard && window.CodexDashboard.getData()) {
       state.dashboard = window.CodexDashboard.getData();
       state.snapshot = window.CodexDashboard.getState();
-      renderComparison(state.dashboard); renderCacheMetrics(state.dashboard); renderTtft(state.dashboard); renderTrend(); loadQueryData(true);
+      renderComparison(state.dashboard); renderCacheMetrics(state.dashboard); renderTtft(state.dashboard); renderTrend();
+      if (isViewVisible('#view-usage')) loadQueryData(true);
     }
   }
 

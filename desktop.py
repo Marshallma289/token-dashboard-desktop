@@ -24,9 +24,11 @@ from backend import APP_VERSION, DashboardDB, DashboardService, create_server, s
 from desktop_tray import (
     DesktopTrayController,
     autostart_supported,
+    cleanup_hibernated_webview_data,
     get_autostart_enabled,
     set_autostart_enabled,
     tray_supported,
+    trim_process_memory,
 )
 from skills_service import check_dependencies as check_skills_dependencies
 from skills_service import forget_endpoint as forget_skills_endpoint
@@ -184,6 +186,65 @@ def _configured_cost_mode() -> str:
             return mode if mode in ("before", "after") else "after"
         except (OSError, ValueError):
             return "after"
+
+
+def _configured_theme() -> str:
+    with _PREFERENCES_LOCK:
+        try:
+            theme = _read_preferences().get("theme")
+            return theme if theme in ("light", "dark") else "dark"
+        except (OSError, ValueError):
+            return "dark"
+
+
+def _webview2_memory_flags() -> tuple[str, ...]:
+    """Return conservative, low-risk Chromium/WebView2 memory flags for Windows."""
+    flags: list[str] = []
+    if os.environ.get("CODEX_TOKEN_KEEP_GPU") != "1":
+        flags.append("--disable-gpu")
+        if os.environ.get("CODEX_TOKEN_DISABLE_IN_PROCESS_GPU") != "1":
+            flags.append("--in-process-gpu")
+    flags.extend([
+        "--disable-gpu-shader-disk-cache",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--mute-audio",
+        "--no-pings",
+        "--disable-features=msWebOOUI,msPdfOOUI,AudioServiceOutOfProcess,BackForwardCache",
+    ])
+    return tuple(flags)
+
+
+def _configure_webview2_memory_flags() -> None:
+    """Append conservative Chromium/WebView2 memory flags on Windows before WebView starts."""
+    if sys.platform != "win32":
+        return
+    existing = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+    parts = existing.split() if existing else []
+    changed = False
+    for flag in _webview2_memory_flags():
+        key = flag.split("=", 1)[0]
+        if not any(item == flag or item.startswith(key + "=") for item in parts):
+            parts.append(flag)
+            changed = True
+    if changed:
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = " ".join(parts)
+
+
+def _make_once_startup_confirmer(job_path: Path, confirmer: Callable[[Path], Any]) -> Callable[[], None]:
+    """Ensure confirm_startup(job_path) executes at most once across WebView2 hibernate/restore loads."""
+    lock = threading.Lock()
+    done = [False]
+
+    def _confirm_once() -> None:
+        with lock:
+            if done[0]:
+                return
+            done[0] = True
+        confirmer(job_path)
+
+    return _confirm_once
 
 
 def _tray_icon_candidates() -> tuple[Path, ...]:
@@ -377,7 +438,7 @@ class DesktopBridge:
         with self._preferences_lock:
             try:
                 _write_preferences(changes)
-                if "cost_mode" in changes and self._tray is not None:
+                if ("cost_mode" in changes or "theme" in changes) and self._tray is not None:
                     self._tray.notify_stats_changed()
                 return {"ok": True}
             except (OSError, ValueError):
@@ -471,12 +532,35 @@ class DesktopBridge:
             raise RuntimeError("数据服务尚未就绪")
         return self._runtime.database
 
+    def get_memory_stats(self) -> Mapping[str, Any]:
+        try:
+            return {"ok": True, "memory": self._data_database().memory_stats()}
+        except Exception as error:
+            return {"ok": False, "error": f"无法读取内存状态：{error}"}
+
+    def trim_memory(self) -> Mapping[str, Any]:
+        try:
+            result = trim_process_memory(
+                self._data_database(),
+                self._window,
+                aggressive=True,
+                lower_webview=False,
+                trim_children=True,
+            )
+            if self._tray is not None:
+                self._tray.notify_stats_changed()
+            return result
+        except Exception as error:
+            return {"ok": False, "error": f"释放内存失败：{error}"}
+
     def get_data_settings(self) -> Mapping[str, Any]:
         try:
+            db = self._data_database()
             payload: dict[str, Any] = {
                 "ok": True,
-                "settings": self._data_database().data_settings(),
+                "settings": db.data_settings(),
                 "desktop": self._desktop_settings_payload(),
+                "memory": db.memory_stats(),
             }
             if self._runtime is not None:
                 payload["skills"] = self._runtime.server.skills_service.storage_settings()
@@ -930,6 +1014,8 @@ def _evaluate_cocoa_js(view: Any, script: str, parse_json: bool,
 
 def _start_desktop_gui(webview, *, func=None, storage_path=None) -> None:
     loop_stopped = threading.Event()
+    if sys.platform == "win32":
+        _configure_webview2_memory_flags()
     if sys.platform == "darwin":
         from webview.platforms import cocoa
 
@@ -1221,6 +1307,7 @@ def main() -> int:
             runtime,
             enabled=_configured_minimize_to_tray(),
             cost_mode_getter=_configured_cost_mode,
+            theme_getter=_configured_theme,
             icon_candidates=_tray_icon_candidates(),
         )
         tray.attach_window(window)
@@ -1235,9 +1322,50 @@ def main() -> int:
 
         _attach_window_event(window, "shown", _on_shown)
         _attach_window_event(window, "closing", tray.on_window_closing)
+        _attach_window_event(window, "minimized", tray.on_window_minimized)
+        _attach_window_event(window, "restored", tray.on_window_restored)
+
+        auto_trim_timer: list[Optional[threading.Timer]] = [None]
+        auto_trim_lock = threading.Lock()
+
+        def _cancel_auto_trim() -> None:
+            with auto_trim_lock:
+                timer = auto_trim_timer[0]
+                auto_trim_timer[0] = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+
+        def _on_loaded() -> None:
+            _cancel_auto_trim()
+            if tray is not None and tray.quitting:
+                return
+
+            def _run_post_load_trim() -> None:
+                with auto_trim_lock:
+                    auto_trim_timer[0] = None
+                if runtime is None or (tray is not None and tray.quitting):
+                    return
+                trim_process_memory(
+                    runtime.database,
+                    window,
+                    aggressive=True,
+                    lower_webview=False,
+                    trim_children=True,
+                )
+
+            timer = threading.Timer(3.5, _run_post_load_trim)
+            timer.daemon = True
+            with auto_trim_lock:
+                auto_trim_timer[0] = timer
+            timer.start()
+
+        _attach_window_event(window, "loaded", _on_loaded)
         job_path = Path(sys.argv[sys.argv.index('--update-job') + 1]) if '--update-job' in sys.argv else None
         if job_path is not None:
-            _attach_window_event(window, "loaded", lambda: confirm_startup(job_path))
+            _attach_window_event(window, "loaded", _make_once_startup_confirmer(job_path, confirm_startup))
         if getattr(sys, 'frozen', False):
             threading.Thread(target=cleanup_completed_updates, args=(installation_dir(), local_data_dir(), job_path), daemon=True, name='desktop-update-cleanup').start()
         _start_desktop_gui(webview)
@@ -1246,8 +1374,19 @@ def main() -> int:
         _show_startup_error(f"客户端无法启动：\n{error}")
         return 1
     finally:
+        if 'auto_trim_timer' in locals():
+            with auto_trim_lock:
+                t = auto_trim_timer[0]
+                auto_trim_timer[0] = None
+            if t is not None:
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
         if tray is not None:
             tray.prepare_exit()
+        if 'window' in locals() and window is not None:
+            cleanup_hibernated_webview_data(window)
         if runtime is not None:
             runtime.stop()
             _record_clean_exit()

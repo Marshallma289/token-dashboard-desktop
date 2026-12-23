@@ -286,8 +286,426 @@ class TrayControllerAndBridgeTests(unittest.TestCase):
             'id="desktopBehaviorSection"',
             'id="minimizeToTrayCheckbox"',
             'id="launchAtStartupCheckbox"',
+            'id="desktopMemoryStatus"',
+            'id="trimMemoryButton"',
         ):
             self.assertIn(marker, html)
+
+
+class TrayPanelDataAndMemoryTests(unittest.TestCase):
+    def test_tray_panel_data_all_ranges_sources_models_and_bucketing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sessions = root / "sessions"
+            sessions.mkdir()
+            now = dt.datetime.now(dt.timezone.utc).replace(hour=14, minute=0, second=0, microsecond=0)
+            rows = []
+            # Today's two requests at different hours
+            for idx, (hour, model, inp, cached, out) in enumerate([
+                (9, "gpt-6-luna", 100_000, 80_000, 10_000),
+                (13, "gpt-5.4", 50_000, 30_000, 5_000),
+            ], 1):
+                ts = now.replace(hour=hour).isoformat()
+                rows.extend([
+                    {"timestamp": ts, "type": "session_meta",
+                     "payload": {"id": f"th-today-{idx}", "cwd": "demo", "model_provider": "openai"}},
+                    {"timestamp": ts, "type": "turn_context",
+                     "payload": {"turn_id": f"t-today-{idx}", "model": model}},
+                    {"timestamp": ts, "type": "token_usage_record",
+                     "payload": {"thread_id": f"th-today-{idx}", "turn_id": f"t-today-{idx}", "response_id": f"r-today-{idx}",
+                                 "usage": {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out, "total_tokens": inp + out}}},
+                ])
+            # 35 historical days to verify <= 24 bar bucketing on "all"
+            for d_off in range(1, 36):
+                ts = (now - dt.timedelta(days=d_off)).isoformat()
+                rows.extend([
+                    {"timestamp": ts, "type": "session_meta",
+                     "payload": {"id": f"th-d-{d_off}", "cwd": "demo", "model_provider": "openai"}},
+                    {"timestamp": ts, "type": "turn_context",
+                     "payload": {"turn_id": f"t-d-{d_off}", "model": "gpt-6-luna"}},
+                    {"timestamp": ts, "type": "token_usage_record",
+                     "payload": {"thread_id": f"th-d-{d_off}", "turn_id": f"t-d-{d_off}", "response_id": f"r-d-{d_off}",
+                                 "usage": {"input_tokens": 10_000, "cached_input_tokens": 5_000, "output_tokens": 2_000, "total_tokens": 12_000}}},
+                ])
+            (sessions / "multi.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            db = DashboardDB(root / "usage.sqlite3", roots=[sessions], timezone_name="UTC")
+            try:
+                db.scan()
+                today = db.tray_panel_data("today", cost_mode="after")
+                self.assertEqual(today["range"], "today")
+                self.assertEqual(today["summary"]["total_tokens"], 165_000)
+                self.assertEqual(today["summary"]["request_count"], 2)
+                self.assertTrue(len(today["trend"]) >= 14)
+                self.assertEqual(sum(p["tokens"] for p in today["trend"]), 165_000)
+                self.assertEqual(today["sources"][0]["kind"], "codex")
+                self.assertEqual(today["top_models"][0]["model"], "gpt-6-luna")
+
+                week = db.tray_panel_data("7d", cost_mode="after")
+                self.assertEqual(week["range"], "7d")
+                self.assertEqual(len(week["trend"]), 7)
+
+                all_data = db.tray_panel_data("all", cost_mode="before")
+                self.assertEqual(all_data["range"], "all")
+                self.assertLessEqual(len(all_data["trend"]), 24)
+                self.assertEqual(sum(p["requests"] for p in all_data["trend"]), 37)
+            finally:
+                db.close()
+
+    def test_db_memory_limits_and_trim_reclaims_readers_and_caches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = DashboardDB(root / "usage.sqlite3", roots=[], timezone_name="UTC")
+            try:
+                self.assertEqual(db._max_readers, 8)
+                self.assertEqual(db._max_idle_readers, 1)
+                cache_size = db._connection.execute("PRAGMA cache_size").fetchone()[0]
+                self.assertEqual(cache_size, -4000)
+                # Populate dashboard cache beyond LRU cap of 2
+                for days in (1, 7, 14, 30, 90, 0):
+                    db.dashboard(days)
+                self.assertLessEqual(len(db._dashboard_cache), 2)
+                # Ensure at least 1 idle reader exists, then trim
+                stats_before = db.memory_stats()
+                self.assertGreaterEqual(stats_before["dashboard_cache_entries"], 1)
+                self.assertIsNotNone(stats_before["working_set_bytes"])
+                self.assertGreater(stats_before["working_set_bytes"], 0)
+                if desktop.sys.platform == "win32":
+                    self.assertIsNotNone(stats_before["private_bytes"])
+                    self.assertGreater(stats_before["private_bytes"], 0)
+                trimmed = db.trim_memory(aggressive=True)
+                self.assertTrue(trimmed["ok"])
+                stats_after = db.memory_stats()
+                self.assertEqual(stats_after["idle_readers"], 0)
+                self.assertEqual(stats_after["dashboard_cache_entries"], 0)
+            finally:
+                db.close()
+
+    def test_tray_popup_position_clamping_and_blur_grace(self):
+        # Bottom-right Windows taskbar cursor near edge
+        x, y = desktop_tray.compute_tray_popup_position(
+            1880, 1055, 0, 0, 1920, 1040, panel_w=356, panel_h=456, margin=10
+        )
+        self.assertEqual(x, 1920 - 356 - 10)
+        self.assertEqual(y, 1040 - 456 - 10)
+        # Top menu bar cursor
+        tx, ty = desktop_tray.compute_tray_popup_position(
+            100, 12, 0, 24, 1440, 876, panel_w=356, panel_h=456, margin=10
+        )
+        self.assertEqual(tx, 10)
+        self.assertEqual(ty, 34)
+        # Blur click grace window
+        self.assertTrue(desktop_tray.should_suppress_reopen_after_blur(10.0, 10.15, grace_seconds=0.30))
+        self.assertFalse(desktop_tray.should_suppress_reopen_after_blur(10.0, 10.45, grace_seconds=0.30))
+        self.assertFalse(desktop_tray.should_suppress_reopen_after_blur(0.0, 10.0, grace_seconds=0.30))
+
+    def test_controller_hide_schedules_suspend_and_show_cancels_and_resumes(self):
+        class FakeRuntime:
+            class _DB:
+                def dashboard(self, _days):
+                    return {"summary": {"total_tokens": 100}}
+
+                def trim_memory(self, *, aggressive=False):
+                    return {"ok": True, "closed_readers": 1, "before": {}, "after": {}}
+
+                def memory_stats(self):
+                    return {"working_set_mb": 42.0}
+
+            database = _DB()
+
+        controller = desktop_tray.DesktopTrayController(
+            FakeRuntime(), enabled=True, refresh_interval=60, suspend_delay=5.0
+        )
+        window = _FakeWindow()
+        controller._window = window
+        controller._backend = _FakeTrayBackend()
+        self.addCleanup(controller.prepare_exit)
+        controller.start()
+
+        with patch.object(desktop_tray, "set_webview_memory_low") as mock_low, \
+             patch.object(desktop_tray, "restore_hibernated_webview", return_value=False) as mock_restore, \
+             patch.object(desktop_tray, "resume_webview") as mock_resume:
+            controller.hide_window()
+            self.assertTrue(window.hidden)
+            self.assertIsNotNone(controller._suspend_timer)
+            mock_low.assert_called_once_with(window, True)
+
+            controller.show_window()
+            self.assertFalse(window.hidden)
+            self.assertIsNone(controller._suspend_timer)
+            mock_restore.assert_called_once_with(window)
+            mock_resume.assert_called_once_with(window)
+
+    def test_controller_hibernate_on_hide_and_fallback_to_suspend(self):
+        class FakeRuntime:
+            class _DB:
+                def dashboard(self, _days):
+                    return {"summary": {"total_tokens": 100}}
+
+                def trim_memory(self, *, aggressive=False):
+                    return {"ok": True, "closed_readers": 0, "before": {}, "after": {}}
+
+                def memory_stats(self):
+                    return {"working_set_mb": 12.0}
+
+            database = _DB()
+
+        controller = desktop_tray.DesktopTrayController(
+            FakeRuntime(), enabled=True, refresh_interval=60, suspend_delay=0.0
+        )
+        window = _FakeWindow()
+        controller._window = window
+        controller._backend = _FakeTrayBackend()
+        self.addCleanup(controller.prepare_exit)
+        controller.start()
+
+        with patch.object(desktop_tray.sys, "platform", "win32"), \
+             patch.object(desktop_tray, "set_webview_memory_low"), \
+             patch.object(desktop_tray, "hibernate_webview", return_value=True) as mock_hib, \
+             patch.object(desktop_tray, "suspend_webview") as mock_susp, \
+             patch.object(desktop_tray, "trim_process_memory") as mock_trim, \
+             patch.object(desktop_tray.time, "sleep"):
+            controller.hide_window()
+            mock_hib.assert_called_once()
+            self.assertIs(mock_hib.call_args.args[0], window)
+            self.assertTrue(callable(mock_hib.call_args.kwargs.get("should_proceed")))
+            self.assertTrue(mock_hib.call_args.kwargs["should_proceed"]())
+            mock_susp.assert_not_called()
+            mock_trim.assert_called_once()
+            self.assertTrue(mock_trim.call_args.kwargs.get("trim_children"))
+
+        with patch.object(desktop_tray, "restore_hibernated_webview", return_value=True) as mock_restore, \
+             patch.object(desktop_tray, "resume_webview") as mock_resume:
+            controller.show_window()
+            mock_restore.assert_called_once_with(window)
+            mock_resume.assert_not_called()
+
+        with patch.object(desktop_tray.sys, "platform", "win32"), \
+             patch.object(desktop_tray, "set_webview_memory_low"), \
+             patch.object(desktop_tray, "hibernate_webview", return_value=False) as mock_hib, \
+             patch.object(desktop_tray, "suspend_webview") as mock_susp, \
+             patch.object(desktop_tray, "trim_process_memory") as mock_trim:
+            controller.hide_window()
+            mock_hib.assert_called_once()
+            mock_susp.assert_called_once_with(window)
+            mock_trim.assert_called_once()
+
+    def test_hibernate_fast_wake_race_does_not_dispose_restored_webview(self):
+        class FakeRuntime:
+            database = None
+
+        class _Controls:
+            def __init__(self):
+                self.removed = False
+
+            def Remove(self, _wv):
+                self.removed = True
+
+        class _WebView:
+            def __init__(self):
+                self.disposed = False
+                self.CoreWebView2 = type("_Core", (), {"BrowserProcessId": 12345, "Stop": lambda self: None})()
+
+            def Dispose(self):
+                self.disposed = True
+
+        class _Form:
+            IsDisposed = False
+            InvokeRequired = True
+
+            def __init__(self):
+                self.Controls = _Controls()
+                self.wv = _WebView()
+                self.browser = type("_B", (), {"webview": self.wv, "user_data_folder": "C:/temp/wv"})()
+
+        form = _Form()
+        window = _FakeWindow()
+        window.native = form
+
+        controller = desktop_tray.DesktopTrayController(
+            FakeRuntime(), enabled=True, refresh_interval=60, suspend_delay=0.0
+        )
+        controller._window = window
+        controller._backend = _FakeTrayBackend()
+        self.addCleanup(controller.prepare_exit)
+        controller.start()
+
+        # Simulate deferred UI-thread execution: wake runs BEFORE queued _dispose runs.
+        def _deferred_sync(_win, fn):
+            controller.show_window()
+            return True, fn()
+
+        with patch.object(desktop_tray.sys, "platform", "win32"), \
+             patch.object(desktop_tray, "set_webview_memory_low"), \
+             patch.object(desktop_tray, "resume_webview"), \
+             patch.object(desktop_tray, "_dispatch_winforms_sync", side_effect=_deferred_sync), \
+             patch.object(desktop_tray, "trim_process_memory") as mock_trim:
+            controller.hide_window()
+            self.assertFalse(form.wv.disposed)
+            self.assertFalse(form.Controls.removed)
+            self.assertFalse(getattr(form, "_codex_hibernated", False))
+            mock_trim.assert_not_called()
+
+    def test_hibernate_cleanup_removes_only_private_temp_dir_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp) / "wv-private"
+            temp_dir.mkdir()
+            (temp_dir / "lock.dat").write_text("x", encoding="utf-8")
+
+            keep_dir = Path(tmp) / "wv-persistent"
+            keep_dir.mkdir()
+
+            class _Controls:
+                def Remove(self, _wv):
+                    pass
+
+            class _Core:
+                BrowserProcessId = 99999
+                stopped = False
+
+                def Stop(self):
+                    self.stopped = True
+
+            class _WebView:
+                def __init__(self):
+                    self.CoreWebView2 = _Core()
+                    self.disposed = False
+
+                def Dispose(self):
+                    self.disposed = True
+                    self.CoreWebView2 = None
+
+            class _Browser:
+                def __init__(self, folder):
+                    self.webview = _WebView()
+                    self.user_data_folder = str(folder)
+                    self.clear_user_data = lambda: (_ for _ in ()).throw(AssertionError("should be replaced"))
+
+            class _Form:
+                IsDisposed = False
+
+                def __init__(self, folder):
+                    self.Controls = _Controls()
+                    self.browser = _Browser(folder)
+
+            # Private mode: saves PID, stops CoreWebView2, replaces clear_user_data, deletes folder once.
+            form = _Form(temp_dir)
+            win = _FakeWindow()
+            win.native = form
+            fake_wv_mod = type("_WVMod", (), {"_state": {"private_mode": True}})()
+            with patch.object(desktop_tray.sys, "platform", "win32"), \
+                 patch.object(desktop_tray, "_dispatch_winforms_sync", side_effect=lambda _w, fn: (True, fn())), \
+                 patch.object(desktop_tray, "_wait_for_pid_exit") as mock_wait, \
+                 patch.dict("sys.modules", {"webview": fake_wv_mod}):
+                self.assertTrue(desktop_tray.hibernate_webview(win))
+                self.assertTrue(form._codex_hibernated)
+                self.assertEqual(form._codex_hibernated_browser_pid, 99999)
+                self.assertTrue(form.browser.clear_user_data())
+                mock_wait.assert_called_once_with(99999, timeout_ms=3000)
+                self.assertFalse(temp_dir.exists())
+                # Second call (e.g. finally fallback) is idempotent no-op.
+                self.assertFalse(desktop_tray.cleanup_hibernated_webview_data(win))
+
+            # Non-private mode: MUST NOT delete persistent user data folder.
+            form2 = _Form(keep_dir)
+            win2 = _FakeWindow()
+            win2.native = form2
+            fake_wv_mod_non_priv = type("_WVMod", (), {"_state": {"private_mode": False}})()
+            with patch.object(desktop_tray.sys, "platform", "win32"), \
+                 patch.object(desktop_tray, "_dispatch_winforms_sync", side_effect=lambda _w, fn: (True, fn())), \
+                 patch.dict("sys.modules", {"webview": fake_wv_mod_non_priv}):
+                self.assertTrue(desktop_tray.hibernate_webview(win2))
+                self.assertFalse(form2.browser.clear_user_data())
+                self.assertTrue(keep_dir.exists())
+
+    def test_hibernated_cleanup_retries_after_locked_directory_is_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "private"
+            folder.mkdir()
+            win = _FakeWindow()
+            form = win.native = _FakeWindow()
+            form._codex_hibernated = True
+            form._codex_hibernated_private_mode = True
+            form._codex_hibernated_cache_dir = str(folder)
+            form._codex_hibernated_browser_pid = 12345
+            with patch.object(desktop_tray, "_wait_for_pid_exit"):
+                with patch.object(desktop_tray.shutil, "rmtree", side_effect=PermissionError), patch.object(desktop_tray.time, "sleep"):
+                    self.assertFalse(desktop_tray.cleanup_hibernated_webview_data(win))
+                self.assertEqual(form._codex_hibernated_cache_dir, str(folder))
+                self.assertEqual(form._codex_hibernated_browser_pid, 12345)
+                self.assertTrue(form._codex_hibernated_private_mode)
+                self.assertTrue(desktop_tray.cleanup_hibernated_webview_data(win))
+                self.assertFalse(folder.exists())
+                self.assertIsNone(form._codex_hibernated_cache_dir)
+                self.assertIsNone(form._codex_hibernated_browser_pid)
+                self.assertFalse(form._codex_hibernated_private_mode)
+                self.assertFalse(desktop_tray.cleanup_hibernated_webview_data(win))
+
+    def test_trim_memory_preserves_active_pricing_sync_preview_and_expires_old(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = DashboardDB(root / "usage.sqlite3", roots=[], timezone_name="UTC")
+            try:
+                now = time.monotonic()
+                db._pricing_sync_previews["active-tok"] = {"created_mono": now, "payload": {}}
+                db._pricing_sync_previews["expired-tok"] = {"created_mono": now - 901.0, "payload": {}}
+                res = db.trim_memory(aggressive=True)
+                self.assertTrue(res["ok"])
+                self.assertIn("active-tok", db._pricing_sync_previews)
+                self.assertNotIn("expired-tok", db._pricing_sync_previews)
+            finally:
+                db.close()
+
+    def test_once_startup_confirmer_runs_only_once(self):
+        calls = []
+        once = desktop._make_once_startup_confirmer(Path("job.json"), lambda p: calls.append(p))
+        once()
+        once()
+        once()
+        self.assertEqual(calls, [Path("job.json")])
+
+    def test_webview2_memory_flags_idempotent_and_bridge_memory_methods(self):
+        import os
+
+        with patch.object(desktop.sys, "platform", "win32"), \
+             patch.dict(os.environ, {"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--custom-flag=1"}, clear=False):
+            os.environ.pop("CODEX_TOKEN_KEEP_GPU", None)
+            desktop._configure_webview2_memory_flags()
+            first = os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]
+            desktop._configure_webview2_memory_flags()
+            second = os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]
+            self.assertEqual(first, second)
+            self.assertIn("--custom-flag=1", first)
+            self.assertIn("--disable-gpu", first)
+            self.assertIn("--in-process-gpu", first)
+            self.assertIn("--disable-gpu-shader-disk-cache", first)
+            # Converged: risky experimental flags must NOT be injected.
+            self.assertNotIn("--renderer-process-limit=1", first)
+            self.assertNotIn("--max-old-space-size=96", first)
+            self.assertNotIn("--disable-component-update", first)
+            self.assertNotIn("--disable-breakpad", first)
+            self.assertNotIn("msSmartScreenProtection", first)
+
+        with patch.object(desktop.sys, "platform", "win32"), \
+             patch.dict(os.environ, {"CODEX_TOKEN_KEEP_GPU": "1", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": ""}, clear=False):
+            flags = desktop._webview2_memory_flags()
+            self.assertNotIn("--disable-gpu", flags)
+            self.assertNotIn("--in-process-gpu", flags)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = DashboardDB(root / "usage.sqlite3", roots=[], timezone_name="UTC")
+            try:
+                fake_runtime = type("FakeRT", (), {"database": db})()
+                bridge = desktop.DesktopBridge(fake_runtime)
+                stats = bridge.get_memory_stats()
+                self.assertTrue(stats["ok"])
+                self.assertIn("idle_readers", stats["memory"])
+                trimmed = bridge.trim_memory()
+                self.assertTrue(trimmed["ok"])
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

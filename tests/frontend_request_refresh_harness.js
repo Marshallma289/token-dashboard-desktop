@@ -492,6 +492,47 @@ async function testNewerSseDuringManualDashboardRead() {
   assert.equal(env.requests.filter(request => request.options.method === 'POST').length, 1);
 }
 
+async function testLazyCrossTabVersionInvalidationAndCancelOnLeave() {
+  const env = analyticsEnvironment(), api = env.api;
+  api.bindEvents();
+  // Start on requests subview visible, tasks & sessions hidden.
+  env.node('#view-usage').hidden = false;
+  env.node('#requestsPanel').hidden = false;
+  env.node('#tasksPanel').hidden = true;
+  env.node('#sessionsPanel').hidden = true;
+  api.state.dashboard = { dataVersion: 1, localDate: '2026-12-23', summary: {} };
+  const first = api.loadQueryData();
+  assert.equal(env.requests.length, 1);
+  assert.match(env.requests[0].url, /^\/api\/requests\?/);
+  env.requests[0].resolve(page('v1-req'));
+  await first;
+  assert.equal(api.state.requests.data[0].request_id, 'v1-req');
+
+  // Switch to tasks subview, then advance dataVersion to 2.
+  env.node('#requestsPanel').hidden = true;
+  env.node('#tasksPanel').hidden = false;
+  api.state.dashboard = { dataVersion: 2, localDate: '2026-12-23', summary: {} };
+  const taskLoad = api.loadQueryData();
+  assert.equal(env.requests.length, 2);
+  assert.match(env.requests[1].url, /^\/api\/tasks\?/);
+  env.requests[1].resolve({ data: [{ task_id: 'v2-task', summary: {} }] });
+  await taskLoad;
+
+  // Switch back to requests subview: MUST refetch /api/requests for v2!
+  env.node('#tasksPanel').hidden = true;
+  env.node('#requestsPanel').hidden = false;
+  const reqV2 = api.loadQueryData();
+  assert.equal(env.requests.length, 3, 'hidden requests tab cache must invalidate when dataVersion advances');
+  assert.match(env.requests[2].url, /^\/api\/requests\?/);
+
+  // Leave usage view while request v2 is still in-flight: must abort and not repopulate cleared DOM.
+  env.window.dispatchEvent({ type: 'codex-dashboard:view-change', detail: { previousView: 'usage', view: 'overview' } });
+  assert.equal(env.requests[2].options.signal.aborted, true, 'leaving usage view aborts in-flight requests');
+  env.requests[2].resolve(page('stale-after-leave'));
+  await reqV2;
+  assert.equal(api.state.requests.data.length, 0, 'late response after leaving usage view must not repopulate state');
+}
+
 async function runAll() {
   await testAnalyticsRefresh();
   await testSessionFilteringDrilldownAndClear();
@@ -500,6 +541,7 @@ async function runAll() {
   await testSameVersionRecoveryAndEarlyFilters();
   await testManualAndSseRefresh();
   await testNewerSseDuringManualDashboardRead();
+  await testLazyCrossTabVersionInvalidationAndCancelOnLeave();
   process.stdout.write('Request speed and refresh regressions passed.\n');
 }
 

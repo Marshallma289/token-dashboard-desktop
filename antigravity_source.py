@@ -467,11 +467,15 @@ def parse_transcript(
                 break
         workspace_val = row_ws or conv_workspace or 'Antigravity'
 
-        # Request-level duration & speed estimation when explicit timing or tool dispatch exists.
+        # Tool events can precede the end of a multi-tool response.
         duration_ms: Optional[float] = None
         timing_source: Optional[str] = None
         explicit_dur = _as_float(obj.get('duration_ms'))
-        if explicit_dur is not None and 0 < explicit_dur <= 3_600_000:
+        generation_ms = _as_float(obj.get('generation_duration_ms'))
+        if generation_ms is not None and 0 < generation_ms <= 3_600_000:
+            duration_ms = generation_ms
+            timing_source = 'antigravity_generation_ms'
+        elif explicit_dur is not None and 0 < explicit_dur <= 3_600_000:
             duration_ms = explicit_dur
             timing_source = 'antigravity_duration_ms'
         elif obj.get('completed_at') is not None and created_raw is not None:
@@ -482,18 +486,6 @@ def parse_transcript(
                 if 0 < diff <= 3_600_000:
                     duration_ms = diff
                     timing_source = 'antigravity_completed_at'
-        elif isinstance(obj.get('tool_calls'), list) and len(obj['tool_calls']) > 0 and idx + 1 < len(entries):
-            _, next_obj = entries[idx + 1]
-            if next_obj.get('type') == 'GENERIC' and next_obj.get('source') == 'MODEL':
-                next_raw = next_obj.get('created_at') if next_obj.get('created_at') is not None else next_obj.get('timestamp')
-                next_dt = _parse_datetime(next_raw, tz)
-                raw_cur = _parse_datetime(created_raw, tz)
-                if next_dt is not None and raw_cur is not None:
-                    diff = (next_dt - raw_cur).total_seconds() * 1000.0
-                    if 0 < diff <= 3_600_000:
-                        duration_ms = diff
-                        timing_source = 'antigravity_tool_dispatch'
-
         req_speed: Optional[float] = None
         req_excl: Optional[str] = None
         if duration_ms is None:

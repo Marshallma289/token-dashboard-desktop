@@ -52,7 +52,7 @@ APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = local_data_dir() / "usage.sqlite3"
 DEFAULT_PROVIDER_CONFIG = APP_DIR / "providers.json"
 PARSER_SCHEMA_VERSION = 8
-ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 2
+ANTIGRAVITY_PARSER_VERSION = PARSER_SCHEMA_VERSION + 3
 DEFAULT_SCAN_INTERVAL_SECONDS = 60.0
 APP_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
 VALID_SOURCE_KINDS = ("codex", "hermes", "antigravity")
@@ -1506,6 +1506,17 @@ def _unpack_hermes_meta(raw: Any) -> Dict[str, Any]:
     return result
 
 
+# Suppress legacy tool-based timing even for retained requests without logs.
+# Keep the original snapshot and its fingerprint intact.
+_REQUEST_TIMING_COLUMNS = """
+    CASE WHEN s.request_timing_source IS NOT 'antigravity_tool_dispatch'
+        THEN s.request_duration_estimate_ms END AS request_duration_estimate_ms,
+    CASE WHEN s.request_timing_source IS NOT 'antigravity_tool_dispatch'
+        THEN s.request_output_tokens_per_second_estimate END AS request_output_tokens_per_second_estimate,
+    NULLIF(s.request_timing_source, 'antigravity_tool_dispatch') AS request_timing_source,
+    CASE WHEN s.request_timing_source = 'antigravity_tool_dispatch' THEN 'missing_end_timestamp'
+        ELSE s.request_speed_exclusion_reason END AS request_speed_exclusion_reason
+"""
 _SNAPSHOT_ENRICHED_COLUMNS = """
     s.id, s.fingerprint, s.context_id, s.timestamp, s.day, s.hour,
     s.input_tokens, s.output_tokens, s.cached_input_tokens,
@@ -1514,8 +1525,7 @@ _SNAPSHOT_ENRICHED_COLUMNS = """
     COALESCE(NULLIF(s.hermes_metadata, ''), '{}') AS hermes_metadata,
     COALESCE(sg.speed_group_key, s.speed_group_key) AS speed_group_key,
     s.speed_group_id, s.speed_output_tokens, s.speed_duration_ms,
-    s.request_duration_estimate_ms, s.request_output_tokens_per_second_estimate,
-    s.request_timing_source, s.request_speed_exclusion_reason,
+    """ + _REQUEST_TIMING_COLUMNS + """,
     s.context_window_tokens, s.context_input_tokens, s.context_observed_at,
     s.cache_read_available, s.cache_write_available, s.ttft_ms,
     COALESCE(ht.thread_key, s.thread_key) AS thread_key,
@@ -2934,8 +2944,7 @@ class DashboardDB:
                         COALESCE(NULLIF(s.hermes_metadata, ''), '{}') AS hermes_metadata,
                         COALESCE(sg.speed_group_key, s.speed_group_key) AS speed_group_key,
                         s.speed_output_tokens, s.speed_duration_ms,
-                        s.request_duration_estimate_ms, s.request_output_tokens_per_second_estimate,
-                        s.request_timing_source, s.request_speed_exclusion_reason,
+                        """ + _REQUEST_TIMING_COLUMNS + """,
                         s.context_window_tokens, s.context_input_tokens, s.context_observed_at,
                         s.cache_read_available, s.cache_write_available, s.ttft_ms,
                         COALESCE(ht.thread_key, s.thread_key) AS thread_key,

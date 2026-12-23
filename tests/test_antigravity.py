@@ -35,6 +35,18 @@ class AntigravitySourceTests(unittest.TestCase):
         self.codex_empty = self.root / "codex_empty"
         self.codex_empty.mkdir(parents=True)
 
+    def test_explicit_speed_boundaries(self):
+        base = dict(type="PLANNER_RESPONSE", source="MODEL", output_tokens=600,
+                    created_at="2026-12-16T10:00:02Z", tool_calls=[{}, {}])
+        path = _write_transcript(self.brain, "timing", [
+            dict(base, duration_ms=3000, generation_duration_ms=2000),
+            dict(base, duration_ms=3000),
+            dict(base, completed_at="2026-12-16T10:00:08Z"),
+            base, dict(type="GENERIC", source="MODEL", created_at="2026-12-16T10:00:09Z")])
+        rows = antigravity_source.parse_transcript(path, "timing")[0]
+        self.assertEqual([r["request_output_tokens_per_second_estimate"] for r in rows],
+                         [300, 200, 100, None])
+
     def test_resolve_root_precedence(self):
         explicit = self.root / "custom-brain"
         with patch.dict(os.environ, {"ANTIGRAVITY_HOME": str(self.root / "ag")}):
@@ -125,9 +137,10 @@ class AntigravitySourceTests(unittest.TestCase):
         self.assertEqual(len(reqs), 3)
         step1 = next(r for r in reqs if r["output_tokens"] == 500)
         self.assertEqual(step1["workspace"], "demo-project")
-        self.assertEqual(step1["request_timing_source"], "antigravity_tool_dispatch")
-        self.assertAlmostEqual(step1["request_duration_estimate_ms"], 5000.0, places=3)
-        self.assertAlmostEqual(step1["request_output_tokens_per_second_estimate"], 100.0, places=3)
+        self.assertIsNone(step1["request_timing_source"])
+        self.assertIsNone(step1["request_duration_estimate_ms"])
+        self.assertIsNone(step1["request_output_tokens_per_second_estimate"])
+        self.assertEqual(step1["request_speed_exclusion_reason"], "missing_end_timestamp")
         self.assertEqual(step1["fresh_input_tokens"], 1000)
         self.assertAlmostEqual(step1["cache_hit_rate"], 0.9, places=6)
 

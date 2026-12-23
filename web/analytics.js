@@ -282,6 +282,7 @@
 
   const requestSpeedNote = '输出 Token ÷ 日志估算的请求耗时（秒），包含首字等待；输出至少 200 Token 且耗时至少 1 秒时显示。';
   const requestSpeedExclusionLabels = {
+    missing_end_timestamp: '缺少可靠的请求结束时间，工具事件无法确定生成耗时',
     missing_start: '缺少请求开始边界', missing_model_output: '缺少模型输出边界',
     missing_timestamp: '缺少有效时间戳', invalid_duration: '请求估算耗时无效',
     unmatched_token_count: '未找到匹配的用量记录', usage_signature_mismatch: '用量记录不匹配',
@@ -290,6 +291,8 @@
     duration_below_1000ms: '估算耗时不足 1 秒'
   };
   const requestTimingSourceLabels = {
+    antigravity_generation_ms: '日志记录的生成耗时', antigravity_duration_ms: '日志记录的请求耗时',
+    antigravity_completed_at: '请求开始至完成',
     token_usage_record: '日志用量记录与 Token 快照匹配',
     last_model_output: '日志中最后一次模型输出边界',
     token_count: '日志 Token 用量快照边界'
@@ -297,6 +300,7 @@
 
   function requestSpeedInfo(row) {
     if (row.source_kind === 'hermes') return { text: '不适用', title: 'Hermes 聚合用量未提供单次请求边界。', reason: 'Hermes 聚合用量未提供单次请求边界。' };
+    const measured = get(row, 'request_timing_source') === 'antigravity_generation_ms';
     const durationRaw = get(row, 'request_duration_estimate_ms');
     const rateRaw = get(row, 'request_output_tokens_per_second_estimate');
     const output = numeric(get(row, 'output_tokens', 'output'));
@@ -312,9 +316,9 @@
             : duration < 1000 ? requestSpeedExclusionLabels.duration_below_1000ms
               : '日志未提供可用的请求速度估算';
     return {
-      text: valid ? `≈ ${rate.toFixed(1)} tok/s` : '—',
+      text: valid ? `${measured ? '' : '≈ '}${rate.toFixed(1)} tok/s` : '—',
       reason: valid ? '' : missingReason,
-      title: valid ? requestSpeedNote : `${missingReason}。${requestSpeedNote}`
+      title: valid ? (measured ? "输出 Token ÷ 日志记录的生成耗时（秒）" : requestSpeedNote) : `${missingReason}。${requestSpeedNote}`
     };
   }
 
@@ -791,10 +795,10 @@
       ['缓存写入 Token', cacheStateText(request, 'cache_write_available', ['cache_write_tokens', 'cache_write_input_tokens', 'cache_write'])],
       ['输出 Token', number(get(request, 'output_tokens', 'output'))], ['Reasoning Token', number(get(request, 'reasoning_output_tokens', 'reasoning_tokens', 'reasoning'))],
       ['总 Token', number(get(request, 'total_tokens', 'total'))], [`费用（当前显示：${currentCostLabel()}）`, costText(currentCost)],
-      ['单次请求速度（日志估算）', speed.text],
+      ['单次请求速度', speed.text],
       ['请求估算耗时（含首字等待）', duration === undefined ? '—' : `≈ ${(numeric(duration) / 1000).toFixed(3)} 秒`],
       ['请求计时来源', timingSource ? requestTimingSourceLabels[timingSource] || timingSource : '—'],
-      ['请求速度说明', requestSpeedNote],
+      ['请求速度说明', speed.reason ? requestSpeedNote : speed.title],
       ['请求速度缺失原因', speed.reason || undefined],
       ['费用（折扣前）', costText(before)],
       ['费用（折扣后）', costText(after)], ['计价状态', pricingStatusLabel(get(request, 'pricing_status', 'pricingStatus'))],

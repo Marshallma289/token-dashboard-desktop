@@ -22,8 +22,8 @@ AUTOSTART_VALUE_NAME = "CodexTokenDashboard"
 MACOS_LAUNCH_AGENT_LABEL = "local.codextokendashboard"
 WIN_NOTIFY_TOOLTIP_MAX = 63
 
-TRAY_PANEL_WIDTH = 356
-TRAY_PANEL_HEIGHT = 456
+TRAY_PANEL_WIDTH = 376
+TRAY_PANEL_HEIGHT = 484
 TRAY_PANEL_MARGIN = 10
 TRAY_BLUR_CLICK_GRACE_SECONDS = 0.30
 
@@ -890,26 +890,61 @@ def _tray_palette(theme: str) -> Dict[str, Tuple[int, int, int, int]]:
 
 
 def _popup_hit_rects() -> Dict[str, Tuple[int, int, int, int]]:
-    """Return logical (x, y, w, h) hit rectangles for the 356x456 floating tray panel."""
+    """Return logical (x, y, w, h) hit rectangles for the 376x484 floating tray panel."""
     rects: Dict[str, Tuple[int, int, int, int]] = {}
-    # Range segmented tabs (4 buttons)
-    rx, ry, rw, rh = 176, 13, 168, 26
-    tab_w = rw // len(TRAY_RANGES)
+    # Range segmented tabs (4 buttons inside track x=182, y=15, w=180, h=28)
+    rx, ry, rh = 184, 17, 24
+    tab_w = 44
     for idx, (key, _label) in enumerate(TRAY_RANGES):
         rects[f"range:{key}"] = (rx + idx * tab_w, ry, tab_w, rh)
-    # Metric segmented tabs (3 buttons)
-    mx, my, mw, mh = 212, 200, 124, 22
-    mw_each = mw // len(TRAY_METRICS)
-    for idx, (key, _label) in enumerate(TRAY_METRICS):
-        rects[f"metric:{key}"] = (mx + idx * mw_each, my, mw_each, mh)
+    # Metric segmented tabs (proportional widths inside track x=206, y=224, w=144, h=24)
+    metric_widths = {"tokens": 52, "requests": 44, "cost": 44}
+    mx, my, mh = 208, 226, 20
+    cursor_x = mx
+    for key, _label in TRAY_METRICS:
+        mw = metric_widths.get(key, 44)
+        rects[f"metric:{key}"] = (cursor_x, my, mw, mh)
+        cursor_x += mw
     # Chart plot area
-    rects["chart"] = (22, 232, 312, 82)
-    # Footer buttons
-    rects["btn:open"] = (12, 414, 92, 30)
-    rects["btn:refresh"] = (110, 414, 54, 30)
-    rects["btn:trim"] = (170, 414, 122, 30)
-    rects["btn:quit"] = (298, 414, 46, 30)
+    rects["chart"] = (26, 258, 324, 84)
+    # Footer buttons (symmetric 14px left/right margins, 6px gaps)
+    rects["btn:open"] = (14, 442, 94, 30)
+    rects["btn:refresh"] = (114, 442, 54, 30)
+    rects["btn:trim"] = (174, 442, 128, 30)
+    rects["btn:quit"] = (308, 442, 54, 30)
     return rects
+
+
+def _windows_dpi_for_point(x: int, y: int, *, fallback_dpi: float = 96.0) -> float:
+    """Return the effective DPI for the monitor containing screen point (x, y) on Windows.
+
+    Automatically respects the current process DPI-awareness context (returns 96 when
+    DPI-unaware, and the monitor's physical DPI such as 120/144/192 when DPI-aware).
+    """
+    if sys.platform != "win32":
+        return float(fallback_dpi or 96.0)
+    try:
+        class _POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+        hmon = user32.MonitorFromPoint(_POINT(int(x), int(y)), 2)  # MONITOR_DEFAULTTONEAREST
+        if hmon:
+            dpi_x = ctypes.c_uint(0)
+            dpi_y = ctypes.c_uint(0)
+            # MDT_EFFECTIVE_DPI = 0
+            if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0 and dpi_x.value >= 96:
+                return float(dpi_x.value)
+    except Exception:
+        pass
+    try:
+        sys_dpi = int(ctypes.windll.user32.GetDpiForSystem())
+        if sys_dpi >= 96:
+            return float(sys_dpi)
+    except Exception:
+        pass
+    return max(96.0, float(fallback_dpi or 96.0))
 
 
 def _point_in_rect(px: float, py: float, rect: Tuple[int, int, int, int]) -> bool:
@@ -926,6 +961,38 @@ def _truncate_text(text: str, max_chars: int) -> str:
 # ---------------------------------------------------------------------------
 # Windows Native WinForms GDI+ Floating Tray Panel + NotifyIcon
 # ---------------------------------------------------------------------------
+
+_WINFORMS_POPUP_FORM_CLASS: Any = None
+
+
+def _get_winforms_popup_form_class() -> Any:
+    """Return a cached flicker-free WinForms Form subclass with double buffering enabled."""
+    global _WINFORMS_POPUP_FORM_CLASS
+    if _WINFORMS_POPUP_FORM_CLASS is not None:
+        return _WINFORMS_POPUP_FORM_CLASS
+
+    from System.Windows.Forms import ControlStyles, Form  # type: ignore[import-not-found]
+
+    class _CodexTrayPopupForm(Form):
+        def __init__(self) -> None:
+            super().__init__()
+            self.DoubleBuffered = True
+            self.SetStyle(
+                ControlStyles.UserPaint
+                | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer
+                | ControlStyles.Opaque,
+                True,
+            )
+            self.UpdateStyles()
+
+        def OnPaintBackground(self, _args: Any) -> None:
+            # The offscreen bitmap covers the entire client area; suppressing WM_ERASEBKGND eliminates hover flicker.
+            pass
+
+    _WINFORMS_POPUP_FORM_CLASS = _CodexTrayPopupForm
+    return _WINFORMS_POPUP_FORM_CLASS
+
 
 class _WinFormsTrayPopup:
     """Zero-WebView, DPI-aware GDI+ floating usage panel modeled after CC Switch."""
@@ -955,7 +1022,8 @@ class _WinFormsTrayPopup:
         self._data: Dict[str, Any] = {}
         self._hover_id: Optional[str] = None
         self._hover_bar: int = -1
-        self._bar_rects: List[Tuple[float, float, float, float]] = []
+        self._bar_slots: List[Tuple[float, float]] = []
+        self._is_hand_cursor: bool = False
         self._last_hide_mono: float = 0.0
         self._trim_flash_text: Optional[str] = None
         self._trim_flash_until: float = 0.0
@@ -968,31 +1036,57 @@ class _WinFormsTrayPopup:
         except Exception:
             return False
 
+    def _sync_scale_for_point(self, form: Any, x: int, y: int) -> None:
+        from System.Drawing import Region, Size  # type: ignore[import-not-found]
+
+        fallback_dpi = getattr(form, "DeviceDpi", 96) or 96
+        dpi = _windows_dpi_for_point(x, y, fallback_dpi=float(fallback_dpi))
+        new_scale = max(1.0, float(dpi) / 96.0)
+        phys_w = int(round(TRAY_PANEL_WIDTH * new_scale))
+        phys_h = int(round(TRAY_PANEL_HEIGHT * new_scale))
+        needs_resize = (
+            abs(new_scale - self._scale) > 1e-3
+            or form.ClientSize.Width != phys_w
+            or form.ClientSize.Height != phys_h
+            or form.Region is None
+        )
+        if not needs_resize:
+            return
+        self._scale = new_scale
+        form.ClientSize = Size(phys_w, phys_h)
+        path = self._rounded_path(0, 0, phys_w, phys_h, 14.0 * self._scale)
+        old_region = form.Region
+        try:
+            form.Region = Region(path)
+        finally:
+            path.Dispose()
+            if old_region is not None:
+                try:
+                    old_region.Dispose()
+                except Exception:
+                    pass
+
     def _ensure_form(self) -> Any:
         if self._form is not None and not getattr(self._form, "IsDisposed", True):
             return self._form
 
-        from System.Drawing import Region, Size  # type: ignore[import-not-found]
         from System.Windows.Forms import (
             AutoScaleMode,
-            Form,
+            Cursor,
             FormBorderStyle,
             FormStartPosition,
         )
 
-        form = Form()
+        form_cls = _get_winforms_popup_form_class()
+        form = form_cls()
         form.FormBorderStyle = getattr(FormBorderStyle, "None")
         form.StartPosition = FormStartPosition.Manual
         form.ShowInTaskbar = False
         form.TopMost = True
         form.KeyPreview = True
         form.AutoScaleMode = getattr(AutoScaleMode, "None")
-        dpi = getattr(form, "DeviceDpi", 96) or 96
-        self._scale = max(1.0, float(dpi) / 96.0)
-        phys_w = int(round(TRAY_PANEL_WIDTH * self._scale))
-        phys_h = int(round(TRAY_PANEL_HEIGHT * self._scale))
-        form.ClientSize = Size(phys_w, phys_h)
-        form.Region = Region(self._rounded_path(0, 0, phys_w, phys_h, 14.0 * self._scale))
+        cursor = Cursor.Position
+        self._sync_scale_for_point(form, cursor.X, cursor.Y)
 
         form.Paint += self._on_paint
         form.MouseMove += self._on_mouse_move
@@ -1040,6 +1134,11 @@ class _WinFormsTrayPopup:
             self.hide()
 
     def _on_mouse_leave(self, _sender: Any, _args: Any) -> None:
+        if self._form is not None and self._is_hand_cursor:
+            from System.Windows.Forms import Cursors
+
+            self._form.Cursor = Cursors.Default
+            self._is_hand_cursor = False
         if self._hover_id is not None or self._hover_bar != -1:
             self._hover_id = None
             self._hover_bar = -1
@@ -1059,14 +1158,17 @@ class _WinFormsTrayPopup:
                 break
 
         new_bar = -1
-        if new_hover is None and _point_in_rect(lx, ly, self._hits["chart"]):
-            for idx, (bx, by, bw, bh) in enumerate(self._bar_rects):
-                if bx - 2 <= lx <= bx + bw + 2 and 228 <= ly <= 316:
+        chart_rect = self._hits["chart"]
+        if new_hover is None and self._bar_slots and _point_in_rect(lx, ly, chart_rect):
+            for idx, (sx0, sx1) in enumerate(self._bar_slots):
+                if sx0 <= lx <= sx1:
                     new_bar = idx
                     break
 
-        if self._form is not None:
-            self._form.Cursor = Cursors.Hand if (new_hover is not None or new_bar >= 0) else Cursors.Default
+        want_hand = new_hover is not None or new_bar >= 0
+        if self._form is not None and want_hand != self._is_hand_cursor:
+            self._form.Cursor = Cursors.Hand if want_hand else Cursors.Default
+            self._is_hand_cursor = want_hand
 
         if new_hover != self._hover_id or new_bar != self._hover_bar:
             self._hover_id = new_hover
@@ -1180,6 +1282,7 @@ class _WinFormsTrayPopup:
 
         form = self._ensure_form()
         cursor = Cursor.Position
+        self._sync_scale_for_point(form, cursor.X, cursor.Y)
         screen = Screen.FromPoint(cursor)
         wa = screen.WorkingArea
         phys_w = form.ClientSize.Width
@@ -1194,10 +1297,12 @@ class _WinFormsTrayPopup:
             self._data = self._safe_load_data(self._range)
         self._hover_id = None
         self._hover_bar = -1
+        self._is_hand_cursor = False
         self._render_bitmap()
         form.Show()
         form.Activate()
-        form.Invalidate()
+        form.Invalidate(False)
+        form.Update()
         self.refresh_data_async()
 
     def hide(self) -> None:
@@ -1229,15 +1334,19 @@ class _WinFormsTrayPopup:
             return
         self._render_bitmap()
         try:
-            self._form.Invalidate()
+            self._form.Invalidate(False)
+            self._form.Update()
         except Exception:
             pass
 
     def _on_paint(self, _sender: Any, args: Any) -> None:
+        from System.Drawing import Rectangle  # type: ignore[import-not-found]
+
         if self._bitmap is None:
             self._render_bitmap()
         if self._bitmap is not None:
-            args.Graphics.DrawImageUnscaled(self._bitmap, 0, 0)
+            # Explicit destination Rectangle prevents GDI+ from rescaling the 96-DPI bitmap on high-DPI displays.
+            args.Graphics.DrawImage(self._bitmap, Rectangle(0, 0, self._bitmap.Width, self._bitmap.Height))
 
     def _render_bitmap(self) -> None:
         from System.Drawing import (
@@ -1245,11 +1354,13 @@ class _WinFormsTrayPopup:
             Font,
             FontStyle,
             Graphics,
+            GraphicsUnit,
             Pen,
             RectangleF,
             SolidBrush,
             StringAlignment,
             StringFormat,
+            StringFormatFlags,
             StringTrimming,
         )
         from System.Drawing.Drawing2D import PixelOffsetMode, SmoothingMode
@@ -1257,8 +1368,9 @@ class _WinFormsTrayPopup:
 
         phys_w = int(round(TRAY_PANEL_WIDTH * self._scale))
         phys_h = int(round(TRAY_PANEL_HEIGHT * self._scale))
-        self._dispose_bitmap()
         bmp = Bitmap(phys_w, phys_h)
+        # Lock bitmap resolution to 96 DPI so ScaleTransform(self._scale, self._scale) is the sole DPI multiplier.
+        bmp.SetResolution(96.0, 96.0)
         g = Graphics.FromImage(bmp)
         try:
             g.SmoothingMode = SmoothingMode.AntiAlias
@@ -1289,25 +1401,31 @@ class _WinFormsTrayPopup:
                     p.Dispose()
                 path.Dispose()
 
-            sf_left = StringFormat()
-            sf_left.Alignment = StringAlignment.Near
-            sf_left.LineAlignment = StringAlignment.Center
-            sf_left.Trimming = StringTrimming.EllipsisCharacter
-            sf_center = StringFormat()
-            sf_center.Alignment = StringAlignment.Center
-            sf_center.LineAlignment = StringAlignment.Center
-            sf_right = StringFormat()
-            sf_right.Alignment = StringAlignment.Far
-            sf_right.LineAlignment = StringAlignment.Center
+            def _make_sf(align: Any, *, trim: bool = False) -> Any:
+                sf = StringFormat(StringFormat.GenericTypographic)
+                sf.Alignment = align
+                sf.LineAlignment = StringAlignment.Center
+                sf.FormatFlags = sf.FormatFlags | StringFormatFlags.NoWrap
+                if trim:
+                    sf.Trimming = StringTrimming.EllipsisCharacter
+                return sf
+
+            sf_left = _make_sf(StringAlignment.Near, trim=True)
+            sf_center = _make_sf(StringAlignment.Center, trim=False)
+            sf_right = _make_sf(StringAlignment.Far, trim=False)
 
             font_family = "Microsoft YaHei UI"
-            f_title = Font(font_family, 9.5, FontStyle.Bold)
-            f_small = Font(font_family, 7.6, FontStyle.Regular)
-            f_tiny = Font(font_family, 7.0, FontStyle.Regular)
-            f_kpi_label = Font(font_family, 7.8, FontStyle.Regular)
-            f_kpi_val = Font(font_family, 13.0, FontStyle.Bold)
-            f_btn = Font(font_family, 8.0, FontStyle.Bold)
-            f_btn_reg = Font(font_family, 7.8, FontStyle.Regular)
+            # Explicit GraphicsUnit.Pixel guarantees consistent typography across 100%-200%+ Windows DPI scaling.
+            f_title = Font(font_family, 13.5, FontStyle.Bold, GraphicsUnit.Pixel)
+            f_sec_title = Font(font_family, 12.0, FontStyle.Bold, GraphicsUnit.Pixel)
+            f_small = Font(font_family, 11.0, FontStyle.Regular, GraphicsUnit.Pixel)
+            f_small_bold = Font(font_family, 11.0, FontStyle.Bold, GraphicsUnit.Pixel)
+            f_tiny = Font(font_family, 10.0, FontStyle.Regular, GraphicsUnit.Pixel)
+            f_tiny_bold = Font(font_family, 10.0, FontStyle.Bold, GraphicsUnit.Pixel)
+            f_kpi_label = Font(font_family, 11.0, FontStyle.Regular, GraphicsUnit.Pixel)
+            f_kpi_val = Font(font_family, 18.0, FontStyle.Bold, GraphicsUnit.Pixel)
+            f_btn = Font(font_family, 11.5, FontStyle.Bold, GraphicsUnit.Pixel)
+            f_btn_reg = Font(font_family, 11.0, FontStyle.Regular, GraphicsUnit.Pixel)
 
             def draw_txt(txt: str, font: Any, color_key: str, x: float, y: float, w: float, h: float, sf: Any = sf_left) -> None:
                 b = brush(color_key)
@@ -1320,24 +1438,24 @@ class _WinFormsTrayPopup:
 
             # --- Header ---
             dot_b = brush("accent_tok")
-            g.FillEllipse(dot_b, 14.0, 21.0, 8.0, 8.0)
+            g.FillEllipse(dot_b, 14.0, 18.0, 8.0, 8.0)
             dot_b.Dispose()
-            draw_txt("Codex Token", f_title, "text", 27, 11, 96, 18)
+            draw_txt("Codex Token", f_title, "text", 27, 12, 148, 20)
             updated = str(self._data.get("updated_at") or "--:--:--")
-            draw_txt(f"更新 {updated}", f_tiny, "muted", 27, 27, 120, 14)
+            draw_txt(f"更新 {updated}", f_tiny, "muted", 27, 33, 148, 15)
 
             # Range segmented pill control
-            fill_round(176, 13, 168, 26, 7.0, "track", "card_border")
+            fill_round(182, 15, 180, 28, 8.0, "track", "card_border")
             for key, label in TRAY_RANGES:
                 rx, ry, rw, rh = self._hits[f"range:{key}"]
                 active = self._range == key
                 hovered = self._hover_id == f"range:{key}"
                 if active:
-                    fill_round(rx + 2, ry + 2, rw - 4, rh - 4, 5.0, "pill_active")
+                    fill_round(rx, ry, rw, rh, 6.0, "pill_active")
                 elif hovered:
-                    fill_round(rx + 2, ry + 2, rw - 4, rh - 4, 5.0, "pill_hover")
+                    fill_round(rx, ry, rw, rh, 6.0, "pill_hover")
                 draw_txt(
-                    label, f_small,
+                    label, f_small_bold if active else f_small,
                     "pill_active_text" if active else "subtext",
                     rx, ry, rw, rh, sf_center,
                 )
@@ -1367,25 +1485,25 @@ class _WinFormsTrayPopup:
                 else ("折前估算" if cost_mode == "before" else "折后估算")
             )
             cards = [
-                (12, 50, "预估费用", format_tray_cost(cost_val), cost_sub, "accent_cost"),
-                (182, 50, "请求次数", format_compact_count(req_cnt), src_req_sub, "accent_req"),
-                (12, 118, "总 Token", format_compact_tokens(tot_tok),
+                (14, 58, "预估费用", format_tray_cost(cost_val), cost_sub, "accent_cost"),
+                (193, 58, "请求次数", format_compact_count(req_cnt), src_req_sub, "accent_req"),
+                (14, 136, "总 Token", format_compact_tokens(tot_tok),
                  f"入 {format_compact_tokens(in_tok)} · 出 {format_compact_tokens(out_tok)}", "accent_tok"),
-                (182, 118, "缓存命中率", format_tray_cache_rate(cache_rate),
+                (193, 136, "缓存命中率", format_tray_cache_rate(cache_rate),
                  f"读 {format_compact_tokens(cache_read)} · 写 {format_compact_tokens(cache_write)}", "accent_cache"),
             ]
             for cx, cy, label, value, sub, accent in cards:
-                fill_round(cx, cy, 162, 60, 10.0, "card", "card_border")
-                # Accent top bar indicator
+                fill_round(cx, cy, 169, 68, 10.0, "card", "card_border")
+                # Accent dot aligned with label row
                 ab = brush(accent)
-                g.FillEllipse(ab, float(cx + 10), float(cy + 11), 5.0, 5.0)
+                g.FillEllipse(ab, float(cx + 12), float(cy + 14), 6.0, 6.0)
                 ab.Dispose()
-                draw_txt(label, f_kpi_label, "subtext", cx + 19, cy + 6, 130, 16)
-                draw_txt(value, f_kpi_val, "text", cx + 10, cy + 21, 144, 22)
-                draw_txt(_truncate_text(sub, 24), f_tiny, "muted", cx + 10, cy + 43, 144, 13)
+                draw_txt(label, f_kpi_label, "subtext", cx + 22, cy + 9, 135, 16)
+                draw_txt(value, f_kpi_val, "text", cx + 12, cy + 26, 145, 24)
+                draw_txt(_truncate_text(sub, 26), f_tiny, "muted", cx + 12, cy + 50, 145, 14)
 
             # --- Trend Bar Chart Card ---
-            fill_round(12, 188, 332, 148, 10.0, "card", "card_border")
+            fill_round(14, 214, 348, 154, 10.0, "card", "card_border")
             trend = self._data.get("trend") if isinstance(self._data.get("trend"), list) else []
             title_txt = TRAY_RANGE_TITLES.get(self._range, "用量趋势")
 
@@ -1394,47 +1512,51 @@ class _WinFormsTrayPopup:
                 hb = trend[self._hover_bar]
                 hv = hb.get(self._metric, 0)
                 header_left = f"{hb.get('key', '')} · {format_tray_metric_value(self._metric, hv)}"
-                draw_txt(_truncate_text(header_left, 28), f_small, "accent_tok", 22, 200, 188, 22)
+                draw_txt(_truncate_text(header_left, 28), f_small_bold, "accent_tok", 26, 224, 174, 24)
             else:
-                draw_txt(title_txt, f_small, "text", 22, 200, 180, 22)
+                draw_txt(title_txt, f_sec_title, "text", 26, 224, 174, 24)
 
-            # Metric switcher pills
-            fill_round(212, 200, 124, 22, 6.0, "track", "card_border")
+            # Metric switcher pills (proportional widths so "Token" never truncates)
+            fill_round(206, 224, 144, 24, 7.0, "track", "card_border")
             for key, label in TRAY_METRICS:
                 mx, my, mw, mh = self._hits[f"metric:{key}"]
                 active = self._metric == key
                 hovered = self._hover_id == f"metric:{key}"
                 if active:
-                    fill_round(mx + 2, my + 2, mw - 4, mh - 4, 4.0, "pill_active")
+                    fill_round(mx, my, mw, mh, 5.0, "pill_active")
                 elif hovered:
-                    fill_round(mx + 2, my + 2, mw - 4, mh - 4, 4.0, "pill_hover")
+                    fill_round(mx, my, mw, mh, 5.0, "pill_hover")
                 draw_txt(
-                    label, f_tiny,
+                    label, f_tiny_bold if active else f_tiny,
                     "pill_active_text" if active else "subtext",
                     mx, my, mw, mh, sf_center,
                 )
 
             # Plot area
-            px0, py0, pw, ph = 22.0, 232.0, 312.0, 80.0
-            grid_pen = pen("grid", 1.0)
-            g.DrawLine(grid_pen, px0, py0 + ph, px0 + pw, py0 + ph)
-            g.DrawLine(grid_pen, px0, py0 + ph * 0.5, px0 + pw, py0 + ph * 0.5)
-            grid_pen.Dispose()
-
-            self._bar_rects = []
+            px0, py0, pw, ph = 26.0, 258.0, 324.0, 84.0
+            self._bar_slots = []
             values = [float(item.get(self._metric) or 0.0) for item in trend]
             max_val = max(values) if values else 0.0
             if not trend or max_val <= 0.0:
-                draw_txt("当前时间范围暂无用量记录", f_small, "muted", px0, py0 + 24, pw, 24, sf_center)
+                grid_pen = pen("grid", 1.0)
+                g.DrawLine(grid_pen, px0, py0 + ph, px0 + pw, py0 + ph)
+                grid_pen.Dispose()
+                draw_txt("当前时间范围暂无用量记录", f_small, "muted", px0, py0 + 28, pw, 24, sf_center)
             else:
+                grid_pen = pen("grid", 1.0)
+                g.DrawLine(grid_pen, px0, py0 + ph, px0 + pw, py0 + ph)
+                g.DrawLine(grid_pen, px0, py0 + ph * 0.5, px0 + pw, py0 + ph * 0.5)
+                grid_pen.Dispose()
                 # Peak label at top-right of plot
-                draw_txt(f"峰值 {format_tray_metric_value(self._metric, max_val)}", f_tiny, "muted", px0, py0 - 3, pw, 12, sf_right)
+                draw_txt(f"峰值 {format_tray_metric_value(self._metric, max_val)}", f_tiny, "muted", px0, py0 - 2, pw, 14, sf_right)
                 n_bars = len(trend)
                 slot = pw / max(1, n_bars)
-                bar_w = max(3.0, min(18.0, slot * 0.66))
-                usable_h = ph - 12.0
+                bar_w = max(3.0, min(18.0, slot * 0.64))
+                usable_h = ph - 16.0
                 for idx, val in enumerate(values):
-                    bx = px0 + idx * slot + (slot - bar_w) * 0.5
+                    slot_x0 = px0 + idx * slot
+                    slot_x1 = slot_x0 + slot
+                    bx = slot_x0 + (slot - bar_w) * 0.5
                     if val > 0.0:
                         bh = max(3.0, (val / max_val) * usable_h)
                         by = py0 + ph - bh
@@ -1443,34 +1565,34 @@ class _WinFormsTrayPopup:
                         bh = 2.0
                         by = py0 + ph - bh
                         ckey = "bar_zero"
-                    self._bar_rects.append((bx, by, bar_w, bh))
+                    self._bar_slots.append((slot_x0, slot_x1))
                     fill_round(bx, by, bar_w, bh, min(3.0, bar_w * 0.4), ckey)
 
                 # X-axis labels: first, mid, last
                 first_lbl = str(trend[0].get("label") or "")
                 last_lbl = str(trend[-1].get("label") or "")
-                draw_txt(first_lbl, f_tiny, "muted", px0, py0 + ph + 2, 70, 14, sf_left)
+                draw_txt(first_lbl, f_tiny, "muted", px0, py0 + ph + 4, 72, 15, sf_left)
                 if n_bars >= 4:
                     mid_lbl = str(trend[n_bars // 2].get("label") or "")
-                    draw_txt(mid_lbl, f_tiny, "muted", px0 + pw * 0.35, py0 + ph + 2, pw * 0.30, 14, sf_center)
+                    draw_txt(mid_lbl, f_tiny, "muted", px0 + pw * 0.35, py0 + ph + 4, pw * 0.30, 15, sf_center)
                 if n_bars >= 2:
-                    draw_txt(last_lbl, f_tiny, "muted", px0 + pw - 70, py0 + ph + 2, 70, 14, sf_right)
+                    draw_txt(last_lbl, f_tiny, "muted", px0 + pw - 72, py0 + ph + 4, 72, 15, sf_right)
 
             # --- Compact Sources & Top Models Strip ---
-            fill_round(12, 344, 332, 60, 10.0, "card", "card_border")
+            fill_round(14, 378, 348, 56, 10.0, "card", "card_border")
             if sources:
-                sx = 22.0
+                sx = 26.0
                 for s in sources[:3]:
                     sk = str(s.get("kind") or "codex")
                     dot_key = "dot_codex" if sk == "codex" else ("dot_agy" if sk == "antigravity" else "dot_hermes")
                     sb = brush(dot_key)
-                    g.FillEllipse(sb, sx, 357.0, 6.0, 6.0)
+                    g.FillEllipse(sb, sx, 392.0, 6.0, 6.0)
                     sb.Dispose()
                     pill_txt = f"{s.get('label', sk)} {format_compact_tokens(s.get('total_tokens', 0))}"
-                    draw_txt(pill_txt, f_small, "text", sx + 9, 351, 94, 18)
-                    sx += 106.0
+                    draw_txt(pill_txt, f_small, "text", sx + 10, 386, 96, 18)
+                    sx += 108.0
             else:
-                draw_txt("来源分布：暂无记录", f_small, "muted", 22, 351, 310, 18)
+                draw_txt("来源分布：暂无记录", f_small, "muted", 26, 386, 324, 18)
 
             top_models = self._data.get("top_models") if isinstance(self._data.get("top_models"), list) else []
             if top_models:
@@ -1478,9 +1600,9 @@ class _WinFormsTrayPopup:
                     f"{_truncate_text(str(m.get('model') or ''), 18)} ({format_compact_tokens(m.get('total_tokens', 0))})"
                     for m in top_models[:2]
                 ]
-                draw_txt("Top 模型：" + " · ".join(model_parts), f_tiny, "subtext", 22, 376, 312, 18)
+                draw_txt("Top 模型：" + " · ".join(model_parts), f_tiny, "subtext", 26, 408, 324, 18)
             else:
-                draw_txt("Top 模型：暂无记录", f_tiny, "muted", 22, 376, 312, 18)
+                draw_txt("Top 模型：暂无记录", f_tiny, "muted", 26, 408, 324, 18)
 
             # --- Footer Action Bar ---
             mem_mb = self._data.get("memory_mb")
@@ -1514,14 +1636,20 @@ class _WinFormsTrayPopup:
                     fill_round(bx, by, bw, bh, 7.0, bg_k, "card_border")
                 draw_txt(label, f_btn if is_primary else f_btn_reg, txt_k, bx, by, bw, bh, sf_center)
 
-            for f in (f_title, f_small, f_tiny, f_kpi_label, f_kpi_val, f_btn, f_btn_reg):
+            for f in (f_title, f_sec_title, f_small, f_small_bold, f_tiny, f_tiny_bold, f_kpi_label, f_kpi_val, f_btn, f_btn_reg):
                 f.Dispose()
             sf_left.Dispose()
             sf_center.Dispose()
             sf_right.Dispose()
         finally:
             g.Dispose()
+        old_bmp = self._bitmap
         self._bitmap = bmp
+        if old_bmp is not None:
+            try:
+                old_bmp.Dispose()
+            except Exception:
+                pass
 
 
 class _WinFormsTrayBackend:
@@ -1980,21 +2108,21 @@ class _CocoaTrayBackend:
         fill_round(0.0, 0.0, float(TRAY_PANEL_WIDTH), float(TRAY_PANEL_HEIGHT), 10.0, "bg")
 
         # Header
-        dot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(14.0, 21.0, 8.0, 8.0))
+        dot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(14.0, 18.0, 8.0, 8.0))
         nscolor("accent_tok").setFill()
         dot.fill()
-        draw_txt("Codex Token", 12.5, True, "text", 27, 11, 100, 18)
+        draw_txt("Codex Token", 13.0, True, "text", 27, 12, 148, 20)
         updated = str(self._data.get("updated_at") or "--:--:--")
-        draw_txt(f"更新 {updated}", 9.5, False, "muted", 27, 27, 120, 14)
+        draw_txt(f"更新 {updated}", 10.0, False, "muted", 27, 33, 148, 15)
 
         # Range tabs
-        fill_round(176, 13, 168, 26, 7.0, "track", "card_border")
+        fill_round(182, 15, 180, 28, 8.0, "track", "card_border")
         for key, label in TRAY_RANGES:
             rx, ry, rw, rh = self._hits[f"range:{key}"]
             active = self._range == key
             if active:
-                fill_round(rx + 2, ry + 2, rw - 4, rh - 4, 5.0, "pill_active")
-            draw_txt(label, 10.5, active, "pill_active_text" if active else "subtext", rx, ry, rw, rh, AppKit.NSTextAlignmentCenter)
+                fill_round(rx, ry, rw, rh, 6.0, "pill_active")
+            draw_txt(label, 11.0, active, "pill_active_text" if active else "subtext", rx, ry, rw, rh, AppKit.NSTextAlignmentCenter)
 
         # KPI cards
         summary = self._data.get("summary") if isinstance(self._data.get("summary"), Mapping) else {}
@@ -2015,75 +2143,75 @@ class _CocoaTrayBackend:
         cost_sub = f"缓存省 {format_tray_cost(save_val)}" if save_val >= 0.001 else ("折前估算" if cost_mode == "before" else "折后估算")
 
         cards = [
-            (12, 50, "预估费用", format_tray_cost(cost_val), cost_sub, "accent_cost"),
-            (182, 50, "请求次数", format_compact_count(req_cnt), src_req_sub, "accent_req"),
-            (12, 118, "总 Token", format_compact_tokens(tot_tok),
+            (14, 58, "预估费用", format_tray_cost(cost_val), cost_sub, "accent_cost"),
+            (193, 58, "请求次数", format_compact_count(req_cnt), src_req_sub, "accent_req"),
+            (14, 136, "总 Token", format_compact_tokens(tot_tok),
              f"入 {format_compact_tokens(in_tok)} · 出 {format_compact_tokens(out_tok)}", "accent_tok"),
-            (182, 118, "缓存命中率", format_tray_cache_rate(cache_rate),
+            (193, 136, "缓存命中率", format_tray_cache_rate(cache_rate),
              f"读 {format_compact_tokens(cache_read)} · 写 {format_compact_tokens(cache_write)}", "accent_cache"),
         ]
         for cx, cy, label, value, sub, accent in cards:
-            fill_round(cx, cy, 162, 60, 10.0, "card", "card_border")
-            cdot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(cx + 10.0, cy + 11.0, 5.0, 5.0))
+            fill_round(cx, cy, 169, 68, 10.0, "card", "card_border")
+            cdot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(cx + 12.0, cy + 14.0, 6.0, 6.0))
             nscolor(accent).setFill()
             cdot.fill()
-            draw_txt(label, 10.5, False, "subtext", cx + 19, cy + 6, 130, 16)
-            draw_txt(value, 16.5, True, "text", cx + 10, cy + 21, 144, 22)
-            draw_txt(sub, 9.5, False, "muted", cx + 10, cy + 43, 144, 13)
+            draw_txt(label, 11.0, False, "subtext", cx + 22, cy + 9, 135, 16)
+            draw_txt(value, 17.5, True, "text", cx + 12, cy + 26, 145, 24)
+            draw_txt(sub, 10.0, False, "muted", cx + 12, cy + 50, 145, 14)
 
         # Trend card
-        fill_round(12, 188, 332, 148, 10.0, "card", "card_border")
-        draw_txt(TRAY_RANGE_TITLES.get(self._range, "用量趋势"), 10.5, True, "text", 22, 200, 180, 22)
-        fill_round(212, 200, 124, 22, 6.0, "track", "card_border")
+        fill_round(14, 214, 348, 154, 10.0, "card", "card_border")
+        draw_txt(TRAY_RANGE_TITLES.get(self._range, "用量趋势"), 11.5, True, "text", 26, 224, 174, 24)
+        fill_round(206, 224, 144, 24, 7.0, "track", "card_border")
         for key, label in TRAY_METRICS:
             mx, my, mw, mh = self._hits[f"metric:{key}"]
             active = self._metric == key
             if active:
-                fill_round(mx + 2, my + 2, mw - 4, mh - 4, 4.0, "pill_active")
-            draw_txt(label, 9.5, active, "pill_active_text" if active else "subtext", mx, my, mw, mh, AppKit.NSTextAlignmentCenter)
+                fill_round(mx, my, mw, mh, 5.0, "pill_active")
+            draw_txt(label, 10.0, active, "pill_active_text" if active else "subtext", mx, my, mw, mh, AppKit.NSTextAlignmentCenter)
 
         trend = self._data.get("trend") if isinstance(self._data.get("trend"), list) else []
         values = [float(item.get(self._metric) or 0.0) for item in trend]
         max_val = max(values) if values else 0.0
-        px0, py0, pw, ph = 22.0, 232.0, 312.0, 80.0
+        px0, py0, pw, ph = 26.0, 258.0, 324.0, 84.0
         if not trend or max_val <= 0.0:
-            draw_txt("当前时间范围暂无用量记录", 10.5, False, "muted", px0, py0 + 24, pw, 24, AppKit.NSTextAlignmentCenter)
+            draw_txt("当前时间范围暂无用量记录", 11.0, False, "muted", px0, py0 + 28, pw, 24, AppKit.NSTextAlignmentCenter)
         else:
-            draw_txt(f"峰值 {format_tray_metric_value(self._metric, max_val)}", 9.5, False, "muted", px0, py0 - 3, pw, 12, AppKit.NSTextAlignmentRight)
+            draw_txt(f"峰值 {format_tray_metric_value(self._metric, max_val)}", 10.0, False, "muted", px0, py0 - 2, pw, 14, AppKit.NSTextAlignmentRight)
             n_bars = len(trend)
             slot = pw / max(1, n_bars)
-            bar_w = max(3.0, min(18.0, slot * 0.66))
-            usable_h = ph - 12.0
+            bar_w = max(3.0, min(18.0, slot * 0.64))
+            usable_h = ph - 16.0
             for idx, val in enumerate(values):
                 bx = px0 + idx * slot + (slot - bar_w) * 0.5
                 bh = max(3.0, (val / max_val) * usable_h) if val > 0.0 else 2.0
                 by = py0 + ph - bh
                 fill_round(bx, by, bar_w, bh, min(3.0, bar_w * 0.4), "bar" if val > 0.0 else "bar_zero")
-            draw_txt(str(trend[0].get("label") or ""), 9.5, False, "muted", px0, py0 + ph + 2, 70, 14)
+            draw_txt(str(trend[0].get("label") or ""), 10.0, False, "muted", px0, py0 + ph + 4, 72, 15)
             if n_bars >= 2:
-                draw_txt(str(trend[-1].get("label") or ""), 9.5, False, "muted", px0 + pw - 70, py0 + ph + 2, 70, 14, AppKit.NSTextAlignmentRight)
+                draw_txt(str(trend[-1].get("label") or ""), 10.0, False, "muted", px0 + pw - 72, py0 + ph + 4, 72, 15, AppKit.NSTextAlignmentRight)
 
         # Sources & Top Models
-        fill_round(12, 344, 332, 60, 10.0, "card", "card_border")
+        fill_round(14, 378, 348, 56, 10.0, "card", "card_border")
         if sources:
-            sx = 22.0
+            sx = 26.0
             for s in sources[:3]:
                 sk = str(s.get("kind") or "codex")
                 dot_key = "dot_codex" if sk == "codex" else ("dot_agy" if sk == "antigravity" else "dot_hermes")
-                sdot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(sx, 357.0, 6.0, 6.0))
+                sdot = AppKit.NSBezierPath.bezierPathWithOvalInRect_(Foundation.NSMakeRect(sx, 392.0, 6.0, 6.0))
                 nscolor(dot_key).setFill()
                 sdot.fill()
-                draw_txt(f"{s.get('label', sk)} {format_compact_tokens(s.get('total_tokens', 0))}", 10.5, False, "text", sx + 9, 351, 94, 18)
-                sx += 106.0
+                draw_txt(f"{s.get('label', sk)} {format_compact_tokens(s.get('total_tokens', 0))}", 11.0, False, "text", sx + 10, 386, 96, 18)
+                sx += 108.0
         else:
-            draw_txt("来源分布：暂无记录", 10.5, False, "muted", 22, 351, 310, 18)
+            draw_txt("来源分布：暂无记录", 11.0, False, "muted", 26, 386, 324, 18)
 
         top_models = self._data.get("top_models") if isinstance(self._data.get("top_models"), list) else []
         if top_models:
             parts = [f"{_truncate_text(str(m.get('model') or ''), 18)} ({format_compact_tokens(m.get('total_tokens', 0))})" for m in top_models[:2]]
-            draw_txt("Top 模型：" + " · ".join(parts), 9.5, False, "subtext", 22, 376, 312, 18)
+            draw_txt("Top 模型：" + " · ".join(parts), 10.0, False, "subtext", 26, 408, 324, 18)
         else:
-            draw_txt("Top 模型：暂无记录", 9.5, False, "muted", 22, 376, 312, 18)
+            draw_txt("Top 模型：暂无记录", 10.0, False, "muted", 26, 408, 324, 18)
 
         # Footer buttons
         mem_mb = self._data.get("memory_mb")

@@ -398,6 +398,90 @@ class TrayPanelDataAndMemoryTests(unittest.TestCase):
         self.assertFalse(desktop_tray.should_suppress_reopen_after_blur(10.0, 10.45, grace_seconds=0.30))
         self.assertFalse(desktop_tray.should_suppress_reopen_after_blur(0.0, 10.0, grace_seconds=0.30))
 
+    def test_tray_popup_hit_rects_bounds_and_proportional_metric_tabs(self):
+        rects = desktop_tray._popup_hit_rects()
+        w_max = desktop_tray.TRAY_PANEL_WIDTH
+        h_max = desktop_tray.TRAY_PANEL_HEIGHT
+        for key, (x, y, w, h) in rects.items():
+            self.assertGreater(w, 0, key)
+            self.assertGreater(h, 0, key)
+            self.assertGreaterEqual(x, 0, key)
+            self.assertGreaterEqual(y, 0, key)
+            self.assertLessEqual(x + w, w_max, key)
+            self.assertLessEqual(y + h, h_max, key)
+
+        # Metric tabs: "Token" gets extra width so it never truncates, and tabs do not overlap.
+        tok = rects["metric:tokens"]
+        req = rects["metric:requests"]
+        cost = rects["metric:cost"]
+        self.assertGreater(tok[2], req[2])
+        self.assertEqual(tok[0] + tok[2], req[0])
+        self.assertEqual(req[0] + req[2], cost[0])
+
+        # Footer buttons: non-overlapping with symmetric outer horizontal margins.
+        btn_open = rects["btn:open"]
+        btn_refresh = rects["btn:refresh"]
+        btn_trim = rects["btn:trim"]
+        btn_quit = rects["btn:quit"]
+        self.assertLess(btn_open[0] + btn_open[2], btn_refresh[0])
+        self.assertLess(btn_refresh[0] + btn_refresh[2], btn_trim[0])
+        self.assertLess(btn_trim[0] + btn_trim[2], btn_quit[0])
+        left_margin = btn_open[0]
+        right_margin = w_max - (btn_quit[0] + btn_quit[2])
+        self.assertEqual(left_margin, right_margin)
+
+    def test_windows_dpi_helper_fallback_and_bitmap_resolution_lock(self):
+        # Non-Windows returns fallback DPI cleanly.
+        with patch.object(desktop_tray.sys, "platform", "linux"):
+            self.assertEqual(desktop_tray._windows_dpi_for_point(10, 20, fallback_dpi=144.0), 144.0)
+
+        # On Windows with System.Drawing available, verify high-DPI render locks bitmap DPI to 96
+        # so ScaleTransform(self._scale, self._scale) is the sole DPI multiplier.
+        if desktop_tray.sys.platform == "win32":
+            try:
+                import clr  # type: ignore[import-not-found]
+                clr.AddReference("System.Drawing")
+                clr.AddReference("System.Windows.Forms")
+            except Exception:
+                return
+            popup = desktop_tray._WinFormsTrayPopup(
+                panel_data_loader=lambda _r: {},
+                theme_getter=lambda: "light",
+                on_open=lambda: None,
+                on_refresh=lambda: None,
+                on_trim=lambda: {},
+                on_quit=lambda: None,
+            )
+            try:
+                popup._scale = 1.5
+                popup._data = {
+                    "trend": [
+                        {"key": "12-18", "label": "12-18", "tokens": 100, "requests": 1, "cost": 0.1},
+                        {"key": "12-19", "label": "12-19", "tokens": 200, "requests": 2, "cost": 0.2},
+                        {"key": "12-20", "label": "12-20", "tokens": 150, "requests": 1, "cost": 0.15},
+                    ]
+                }
+                popup._render_bitmap()
+                first_bmp = popup._bitmap
+                self.assertIsNotNone(first_bmp)
+                self.assertEqual(first_bmp.Width, int(round(desktop_tray.TRAY_PANEL_WIDTH * 1.5)))
+                self.assertEqual(first_bmp.Height, int(round(desktop_tray.TRAY_PANEL_HEIGHT * 1.5)))
+                self.assertAlmostEqual(float(first_bmp.HorizontalResolution), 96.0, places=1)
+                self.assertAlmostEqual(float(first_bmp.VerticalResolution), 96.0, places=1)
+                # Contiguous bar slots cover the chart horizontally without dead gaps.
+                self.assertEqual(len(popup._bar_slots), 3)
+                self.assertAlmostEqual(popup._bar_slots[0][1], popup._bar_slots[1][0], places=3)
+                self.assertAlmostEqual(popup._bar_slots[1][1], popup._bar_slots[2][0], places=3)
+                # Double-buffered flicker-free form class is active.
+                form_cls = desktop_tray._get_winforms_popup_form_class()
+                form = form_cls()
+                try:
+                    self.assertTrue(bool(form.DoubleBuffered))
+                finally:
+                    form.Dispose()
+            finally:
+                popup.dispose()
+
     def test_controller_hide_schedules_suspend_and_show_cancels_and_resumes(self):
         class FakeRuntime:
             class _DB:

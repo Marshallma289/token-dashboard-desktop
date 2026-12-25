@@ -4239,19 +4239,44 @@ class DashboardDB:
         resolved_complete_roots = []
         resolved_complete_prefixes = []
         for root in complete_roots:
-            resolved_root = root.expanduser().resolve()
-            norm_root = os.path.normcase(str(resolved_root))
-            norm_prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+            expanded_root = root.expanduser()
+            resolved_root = expanded_root.resolve()
             resolved_complete_roots.append(resolved_root)
-            resolved_complete_prefixes.append((norm_root, norm_prefix))
+            for candidate_root in (resolved_root, Path(os.path.abspath(str(expanded_root)))):
+                norm_root = os.path.normcase(str(candidate_root))
+                norm_prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+                entry = (norm_root, norm_prefix)
+                if entry not in resolved_complete_prefixes:
+                    resolved_complete_prefixes.append(entry)
+
+        resolved_parent_cache: Dict[str, str] = {}
+
+        def _matches_complete_prefix(norm_path: str) -> bool:
+            return any(norm_path == norm_root or norm_path.startswith(norm_prefix)
+                       for norm_root, norm_prefix in resolved_complete_prefixes)
 
         def _in_complete_roots(path_str: str) -> bool:
             if not resolved_complete_roots:
                 return False
             norm_path = os.path.normcase(os.path.abspath(path_str))
-            for norm_root, norm_prefix in resolved_complete_prefixes:
-                if norm_path == norm_root or norm_path.startswith(norm_prefix):
-                    return True
+            if _matches_complete_prefix(norm_path):
+                return True
+            # Handle deleted files whose stored parent path uses a symlink or
+            # Windows 8.3 short name (e.g. macOS /var -> /private/var or RUNNER~1).
+            # Resolve each distinct parent directory at most once per scan.
+            parent_dir, leaf_name = os.path.split(path_str)
+            if parent_dir:
+                resolved_parent = resolved_parent_cache.get(parent_dir)
+                if resolved_parent is None:
+                    try:
+                        resolved_parent = os.path.normcase(str(Path(parent_dir).resolve()))
+                    except OSError:
+                        resolved_parent = ""
+                    resolved_parent_cache[parent_dir] = resolved_parent
+                if resolved_parent:
+                    candidate = os.path.normcase(os.path.join(resolved_parent, leaf_name))
+                    if _matches_complete_prefix(candidate):
+                        return True
             if os.path.lexists(path_str):
                 path_obj = Path(path_str)
                 return any(_is_within(path_obj, root) for root in resolved_complete_roots)

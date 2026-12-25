@@ -162,6 +162,28 @@ class ScanOptimizationsTests(unittest.TestCase):
         slow_recs, slow_errs = slow_parser.parse(self.path)
         self.assertEqual((fast_recs, fast_errs), (slow_recs, slow_errs))
 
+    def test_deleted_file_under_parent_alias_is_pruned_from_source_files(self):
+        # Simulate a deleted file whose stored DB path uses an un-resolved parent
+        # alias (e.g. macOS /var -> /private/var or Windows 8.3 short name).
+        self.write(usage('thread-a', 'r1', 110))
+        self.db.scan()
+        self.path.unlink()
+        alias_root = self.home / 'alias_sessions'
+        alias_path = str(alias_root / self.path.name)
+        self.db._connection.execute("UPDATE source_files SET path=?", (alias_path,))
+        self.db._connection.commit()
+        real_resolve = Path.resolve
+
+        def fake_resolve(path_obj, strict=False):
+            if str(path_obj) == str(alias_root):
+                return real_resolve(self.root, strict=strict)
+            return real_resolve(path_obj, strict=strict)
+
+        with patch.object(Path, 'resolve', fake_resolve):
+            result = self.db.scan()
+        self.assertEqual(result.files_removed, 1)
+        self.assertEqual(self.db._connection.execute("SELECT COUNT(*) FROM source_files").fetchone()[0], 0)
+
     def test_background_queue_defaults_to_fast_and_coalesces_explicit_force(self):
         for force in (False, True):
             service = DashboardService(self.db)

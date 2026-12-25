@@ -107,6 +107,45 @@ class ScanScheduleTests(unittest.TestCase):
         self.assertEqual(result.files_seen, 0)
         self.assertIsNotNone(service.last_success_at)
 
+    def test_incomplete_files_schedule_fast_retry_and_reset_when_clean(self):
+        from backend import ScanResult
+        service = DashboardService(self.db)
+        with patch.object(self.db, "scan", return_value=ScanResult(incomplete_files=1)):
+            service.refresh()
+        self.assertEqual(service._next_wait_override, 3.0)
+        with patch.object(self.db, "scan", return_value=ScanResult(incomplete_files=0)):
+            service.refresh()
+        self.assertIsNone(service._next_wait_override)
+
+    def test_repeated_failures_back_off_and_recovery_clears_backoff(self):
+        from backend import ScanResult
+        service = DashboardService(self.db)
+        service._record_failure(OSError("first"))
+        self.assertIsNone(service._next_wait_override)
+        service._record_failure(OSError("second"))
+        self.assertEqual(service._next_wait_override, 120.0)
+        service._record_failure(OSError("third"))
+        self.assertEqual(service._next_wait_override, 240.0)
+        service._record_failure(OSError("fourth"))
+        self.assertEqual(service._next_wait_override, 300.0)
+        with patch.object(self.db, "scan", return_value=ScanResult()):
+            service.refresh()
+        self.assertEqual(service.consecutive_failures, 0)
+        self.assertIsNone(service._next_wait_override)
+
+    def test_incremental_check_respects_auto_scan_and_cooldown(self):
+        service = DashboardService(self.db)
+        self.assertTrue(service.request_incremental_check())
+        # Coalesces when already queued.
+        self.assertTrue(service.request_incremental_check())
+        service._refresh_requested.clear()
+        service.refresh()
+        # Immediately after a completed scan, cooldown skips redundant queueing.
+        self.assertFalse(service.request_incremental_check())
+        service._last_scan_mono = None
+        service.auto_scan = False
+        self.assertFalse(service.request_incremental_check())
+
 
 if __name__ == "__main__":
     unittest.main()

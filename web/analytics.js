@@ -1113,7 +1113,7 @@
     }
     if (active) {
       const modeText = active.overwrite_builtin ? '含更新内置参考价' : '保留内置模型特例价';
-      summaryEl.textContent = `已同步 ${active.source} · ${intFmt.format(active.model_count || 0)} 个模型 · ${timestamp(active.synced_at)}（${modeText}，自定义规则始终优先）`;
+      summaryEl.textContent = `已同步 ${active.source} · ${nf.format(active.model_count || 0)} 个模型 · ${timestamp(active.synced_at)}（${modeText}，自定义规则始终优先）`;
       if (clearBtn) clearBtn.hidden = false;
       if (overwriteBox && !state.pricingSyncPreview) overwriteBox.checked = Boolean(active.overwrite_builtin);
     } else {
@@ -1145,13 +1145,13 @@
       const result = await writeJson('/api/pricing/sync/preview', { source, overwrite_builtin: overwriteBuiltin });
       state.pricingSyncPreview = result;
       const s = result.summary || {};
-      $('#pricingSyncPreviewSummary').textContent = `来源：${result.source}（共拉取 ${intFmt.format(result.fetched_count || 0)} 个模型，预计入库 ${intFmt.format(result.stored_count || 0)} 个；自定义规则始终优先）`;
+      $('#pricingSyncPreviewSummary').textContent = `来源：${result.source}（共拉取 ${nf.format(result.fetched_count || 0)} 个模型，预计入库 ${nf.format(result.stored_count || 0)} 个；自定义规则始终优先）`;
       const facts = [
-        ['可补齐本机未计价', `${intFmt.format(s.matched_unpriced || 0)} 个`],
-        ['新增参考价模型', `${intFmt.format(s.added || 0)} 个`],
-        ['参考价变更', `${intFmt.format(s.updated || 0)} 个`],
-        ['自定义规则保护', `${intFmt.format(s.overridden_by_custom || 0)} 个`],
-        ['保留内置特例价', `${intFmt.format(s.builtin_skipped || 0)} 个`],
+        ['可补齐本机未计价', `${nf.format(s.matched_unpriced || 0)} 个`],
+        ['新增参考价模型', `${nf.format(s.added || 0)} 个`],
+        ['参考价变更', `${nf.format(s.updated || 0)} 个`],
+        ['自定义规则保护', `${nf.format(s.overridden_by_custom || 0)} 个`],
+        ['保留内置特例价', `${nf.format(s.builtin_skipped || 0)} 个`],
       ];
       $('#pricingSyncPreviewFacts').innerHTML = facts.map(item => `<div class="analytics-metric"><dt>${esc(item[0])}</dt><dd>${esc(item[1])}</dd></div>`).join('');
       const changes = Array.isArray(result.changes) ? result.changes : [];
@@ -1172,7 +1172,7 @@
           if (!tags.length) tags.push(`<span class="pricing-sync-tag">${esc(kindLabels[item.kind] || item.kind)}</span>`);
           return `<tr><td>${esc(item.model)}</td><td>${esc(item.provider)}</td><td>${tags.join(' ')}</td><td class="num">${esc(formatRateQuad(item.old))}</td><td class="num">${esc(formatRateQuad(item.new))}</td></tr>`;
         }).join('');
-        const moreNote = result.changes_total > 60 ? `<p class="analytics-muted">仅展示前 60 项，共 ${intFmt.format(result.changes_total)} 项差异。</p>` : '';
+        const moreNote = result.changes_total > 60 ? `<p class="analytics-muted">仅展示前 60 项，共 ${nf.format(result.changes_total)} 项差异。</p>` : '';
         listEl.innerHTML = `<table><thead><tr><th>模型</th><th>厂商</th><th>状态</th><th>原价（入/缓读/缓写/出）</th><th>新价（入/缓读/缓写/出）</th></tr></thead><tbody>${rowsHtml}</tbody></table>${moreNote}`;
       }
       previewBox.hidden = false;
@@ -1200,8 +1200,8 @@
       $('#pricingSyncPreview').hidden = true;
       renderPricing();
       renderPricingSync();
-      const hint = matched > 0 ? `检测到 ${intFmt.format(matched)} 个本机未计价模型已匹配参考价，可点击下方“仅补算未计价”回填历史费用。` : '后续新请求将自动按最新参考价估算（自定义规则始终优先）。';
-      showStatus($('#pricingStatus'), `已同步 ${applied.source || ''} 参考价（${intFmt.format(applied.model_count || 0)} 个模型）。${hint}`);
+      const hint = matched > 0 ? `检测到 ${nf.format(matched)} 个本机未计价模型已匹配参考价，可点击下方“仅补算未计价”回填历史费用。` : '后续新请求将自动按最新参考价估算（自定义规则始终优先）。';
+      showStatus($('#pricingStatus'), `已同步 ${applied.source || ''} 参考价（${nf.format(applied.model_count || 0)} 个模型）。${hint}`);
       if (window.CodexDashboard) window.CodexDashboard.refresh();
     } catch (error) {
       showStatus($('#pricingStatus'), `应用同步参考价失败：${error.message}`, true);

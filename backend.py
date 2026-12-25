@@ -23,6 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat as stat_mode
@@ -891,18 +892,69 @@ class RolloutParser:
         self._prefix = None
         self._compare_prefix_size = 0
 
-    _READ_CHUNK_BYTES = 262144
+    _READ_CHUNK_BYTES = 1048576
     _RELEVANT_EVENT_TYPES = frozenset({
         "session_meta", "turn_context", "event_msg",
         "response_item", "token_usage_record", "compacted",
     })
+    _FAST_RESPONSE_ITEM_HEAD_RE = re.compile(
+        rb'^\{\s*"timestamp"\s*:\s*"([^"\\]{1,64})"\s*,'
+        rb'(?:\s*"ordinal"\s*:\s*\d+\s*,)?'
+        rb'\s*"type"\s*:\s*"response_item"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([a-zA-Z0-9_]{1,64})"'
+    )
+    _THREAD_ID_BYTES_RE = re.compile(rb'"thread(?:_id|Id)"\s*:')
+    _FAST_RESPONSE_NON_MSG_TYPES = frozenset({b"reasoning"})
+
+    @classmethod
+    def _try_fast_response_item(cls, raw_line: bytes) -> Optional[Dict[str, Any]]:
+        """Extract metadata from bulky non-message response_item lines without full JSON decode.
+
+        Returns a pre-slimmed event dict or None to fall back to standard json.loads().
+        """
+        if len(raw_line) < 512:
+            return None
+        trimmed = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
+        if not trimmed or trimmed[0] != 123 or trimmed[-1] != 125:
+            return None
+        head = trimmed[:256]
+        if b'"response_item"' not in head:
+            return None
+        match = cls._FAST_RESPONSE_ITEM_HEAD_RE.match(head)
+        if match is None:
+            return None
+        ptype = match.group(2)
+        if not (ptype in cls._FAST_RESPONSE_NON_MSG_TYPES
+                or ptype.endswith(b"_call")
+                or ptype.endswith(b"_output")):
+            return None
+        # Guard against rare duplicate top-level keys or interleaved thread IDs.
+        tail = trimmed[-256:]
+        if b'"type"' in tail or b'"timestamp"' in tail or b'"payload"' in tail:
+            return None
+        if cls._THREAD_ID_BYTES_RE.search(trimmed) is not None:
+            return None
+        ts_bytes = match.group(1)
+        if not ts_bytes.isascii():
+            return None
+        return {
+            "type": "response_item",
+            "timestamp": ts_bytes.decode("ascii"),
+            "payload": {
+                "type": ptype.decode("ascii"),
+                "role": None,
+                "thread_id": None,
+                "threadId": None,
+            },
+            "_fast_slim": True,
+        }
 
     def _iter_json(self, path: Path) -> Iterator[Tuple[int, Dict[str, Any]]]:
         prefix = self._prefix
         loads = json.loads
+        fast_response = self._try_fast_response_item
         try:
             # Stream in bounded chunks so large logs stay within a small memory
-            # budget while still avoiding per-line read/hash/decode overhead.
+            # budget while avoiding per-line decode/JSON overhead on bulky payloads.
             with path.open("rb") as handle:
                 opened = os.fstat(handle.fileno())
                 if (opened.st_dev, opened.st_ino) != self._read_identity:
@@ -914,7 +966,7 @@ class RolloutParser:
                 compare_left = prefix.compare_size if (prefix is not None and prefix.compare_size > 0) else 0
                 compare_hasher = hashlib.sha256() if compare_left > 0 else None
                 line_number = 0
-                carry = b""
+                carry_parts: List[bytes] = []
                 chunk_size = self._READ_CHUNK_BYTES
                 while remaining > 0:
                     chunk = handle.read(chunk_size if remaining > chunk_size else remaining)
@@ -933,16 +985,31 @@ class RolloutParser:
                                 compare_left = 0
                             if compare_left == 0:
                                 prefix.compared_digest = compare_hasher.digest()
-                    buf = carry + chunk if carry else chunk
-                    last_nl = buf.rfind(b"\n")
+                    last_nl = chunk.rfind(b"\n")
                     if last_nl == -1:
-                        carry = buf
+                        carry_parts.append(chunk)
                         continue
-                    complete = buf[:last_nl]
-                    carry = buf[last_nl + 1:]
-                    for line in complete.decode("utf-8", errors="replace").split("\n"):
+                    if carry_parts:
+                        carry_parts.append(chunk[:last_nl])
+                        complete = b"".join(carry_parts)
+                        carry_parts.clear()
+                    else:
+                        complete = chunk[:last_nl]
+                    tail_after_nl = chunk[last_nl + 1:]
+                    if tail_after_nl:
+                        carry_parts.append(tail_after_nl)
+                    for raw_line in complete.split(b"\n"):
                         line_number += 1
-                        if not line or line.isspace():
+                        if not raw_line or raw_line.isspace():
+                            continue
+                        slim = fast_response(raw_line)
+                        if slim is not None:
+                            if prefix is not None:
+                                prefix.observe(line_number, slim)
+                            yield line_number, slim
+                            continue
+                        line = raw_line.decode("utf-8", errors="replace")
+                        if line.isspace():
                             continue
                         try:
                             value = loads(line)
@@ -953,7 +1020,8 @@ class RolloutParser:
                             prefix.observe(line_number, value)
                         if isinstance(value, dict):
                             yield line_number, value
-                if carry:
+                if carry_parts:
+                    carry = carry_parts[0] if len(carry_parts) == 1 else b"".join(carry_parts)
                     line_number += 1
                     self._unterminated_line = line_number
                     line = carry.decode("utf-8", errors="replace")
@@ -1002,7 +1070,7 @@ class RolloutParser:
         finally:
             self._compare_prefix_size = 0
 
-    def parse(self, path: Path, *, simple_events=None) -> Tuple[List[ParsedRecord], int]:
+    def parse(self, path: Path, *, simple_events=None, known_stat=None) -> Tuple[List[ParsedRecord], int]:
         # Single-pass file read: decode JSON lines once, strip bulky response
         # content during buffering, detect modern token_usage_record presence,
         # and construct ParsedRecord objects once at the end.
@@ -1012,7 +1080,7 @@ class RolloutParser:
         self._unterminated_line = None
         fallback_mtime: Optional[float] = None
         try:
-            info = path.stat()
+            info = known_stat if known_stat is not None else path.stat()
             self._read_limit = info.st_size
             self._read_identity = (info.st_dev, info.st_ino)
             fallback_mtime = info.st_mtime
@@ -1040,6 +1108,9 @@ class RolloutParser:
                     has_modern = True
                     buffered_events.append((line_number, event))
                 elif et_norm == "response_item":
+                    if event.get("_fast_slim"):
+                        buffered_events.append((line_number, event))
+                        continue
                     payload = event.get("payload")
                     if isinstance(payload, dict):
                         slim_payload = {
@@ -3645,7 +3716,7 @@ class DashboardDB:
                 else:
                     self._scan_hermes(result)
                     self._scan_antigravity(result)
-                if result.files_scanned > 0:
+                if result.records_added > 0 or result.files_removed > 0 or result.files_scanned >= 4:
                     self._close_idle_readers()
                     with self._lock:
                         if not self._writer_closed:
@@ -4000,6 +4071,8 @@ class DashboardDB:
         if fast is None:
             if checkpoint:
                 records, parse_errors = parser._parse_with_checkpoint(path, checkpoint.signature[1])
+            elif type(parser) is RolloutParser and "parse" not in parser.__dict__:
+                records, parse_errors = parser.parse(path, known_stat=stat)
             else:
                 records, parse_errors = parser.parse(path)
         else:
@@ -4142,8 +4215,7 @@ class DashboardDB:
             or "_parse_with_checkpoint" in self.parser.__dict__
         )
         if len(to_scan) >= 2 and not parser_patched:
-            total_scan_bytes = sum(st.st_size for _, _, st, _, _ in to_scan)
-            max_parallel = 4 if total_scan_bytes > 16 * 1024 * 1024 else 8
+            max_parallel = min(6, max(2, os.cpu_count() or 4))
             workers = min(max_parallel, len(to_scan))
             def _worker(item):
                 p, k, st, prev, cp = item
@@ -4164,6 +4236,37 @@ class DashboardDB:
                     result.incomplete_files += 1
                 if entry is not None:
                     prepared.append(entry)
+        resolved_complete_roots = []
+        resolved_complete_prefixes = []
+        for root in complete_roots:
+            resolved_root = root.expanduser().resolve()
+            norm_root = os.path.normcase(str(resolved_root))
+            norm_prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+            resolved_complete_roots.append(resolved_root)
+            resolved_complete_prefixes.append((norm_root, norm_prefix))
+
+        def _in_complete_roots(path_str: str) -> bool:
+            if not resolved_complete_roots:
+                return False
+            norm_path = os.path.normcase(os.path.abspath(path_str))
+            for norm_root, norm_prefix in resolved_complete_prefixes:
+                if norm_path == norm_root or norm_path.startswith(norm_prefix):
+                    return True
+            if os.path.lexists(path_str):
+                path_obj = Path(path_str)
+                return any(_is_within(path_obj, root) for root in resolved_complete_roots)
+            return False
+
+        has_possible_removed = any(
+            previous['usage_format'] not in ('hermes', 'antigravity')
+            and path not in seen
+            and _in_complete_roots(path)
+            for path, previous in existing.items()
+        )
+        if not prepared and not has_possible_removed:
+            with self._lock:
+                self._maintain_storage()
+            return result
         with self._lock:
             self._batch_existing_rates = {}
             self._batch_snapshot_rows = {}
@@ -4261,7 +4364,7 @@ class DashboardDB:
                 for path, previous in existing.items():
                     if previous['usage_format'] in ('hermes', 'antigravity'):
                         continue
-                    if path not in seen and any(_is_within(Path(path), root) for root in complete_roots):
+                    if path not in seen and _in_complete_roots(path):
                         affected.update(self._detach_source(previous["id"]))
                         self._connection.execute("DELETE FROM source_files WHERE id=?", (previous["id"],))
                         result.files_removed += 1
@@ -6228,6 +6331,9 @@ class DashboardService:
         self.last_duration_ms: Optional[int] = None
         self.consecutive_failures = 0
         self.last_error: Optional[Dict[str, str]] = None
+        self._last_scan_mono: Optional[float] = None
+        self._next_wait_override: Optional[float] = None
+        self._min_auto_check_interval = 5.0
 
     @property
     def version(self) -> int:
@@ -6255,6 +6361,10 @@ class DashboardService:
             self.last_duration_ms = duration_ms
             self.consecutive_failures = 0
             self.last_error = None
+            self._last_scan_mono = time.monotonic()
+            # When a log file is still being written, retry shortly instead of
+            # waiting the full polling interval.
+            self._next_wait_override = min(3.0, self.interval) if result.incomplete_files > 0 else None
         changed = bool(result.files_scanned or result.files_removed or result.records_added)
         if changed:
             with self._changed:
@@ -6268,6 +6378,12 @@ class DashboardService:
         with self._changed:
             self.consecutive_failures += 1
             self.last_error = {"category": type(error).__name__, "at": _now_iso()}
+            self._last_scan_mono = time.monotonic()
+            if self.consecutive_failures >= 2:
+                backoff = max(5.0, self.interval) * (2 ** min(self.consecutive_failures - 1, 3))
+                self._next_wait_override = min(max(self.interval, 300.0), backoff)
+            else:
+                self._next_wait_override = None
 
     def start(self, initial_refresh: bool = True) -> None:
         if self._thread and self._thread.is_alive():
@@ -6285,7 +6401,10 @@ class DashboardService:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            woke = self._wake_scan.wait(self.interval)
+            with self._changed:
+                wait_seconds = self._next_wait_override if self._next_wait_override is not None else self.interval
+                self._next_wait_override = None
+            woke = self._wake_scan.wait(wait_seconds)
             self._wake_scan.clear()
             if self._stop.is_set():
                 break
@@ -6314,6 +6433,19 @@ class DashboardService:
             self._force_refresh_requested |= force
             self._refresh_requested.set()
             self._wake_scan.set()
+
+    def request_incremental_check(self) -> bool:
+        """Coalesced non-blocking incremental scan trigger for window focus/resume."""
+        with self._changed:
+            if not self.auto_scan:
+                return False
+            if self._refresh_requested.is_set():
+                return True
+            if self._last_scan_mono is not None and (time.monotonic() - self._last_scan_mono) < self._min_auto_check_interval:
+                return False
+            self._refresh_requested.set()
+            self._wake_scan.set()
+            return True
 
     def set_scan_options(self, auto_scan: Any, interval_seconds: Any) -> Dict[str, Any]:
         options = self.database.set_scan_options(auto_scan, interval_seconds)
@@ -6886,6 +7018,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return
                 result = service.set_scan_options(body["auto_scan"], body["interval_seconds"])
                 self._write_json(result)
+                return
+            if route == "/api/scan/check":
+                if body:
+                    self._write_json({"error": "invalid_body"}, HTTPStatus.BAD_REQUEST)
+                    return
+                queued = service.request_incremental_check()
+                self._write_json({"queued": queued}, HTTPStatus.ACCEPTED)
                 return
             if route in ("/api/scan/now", "/api/refresh"):
                 if body:

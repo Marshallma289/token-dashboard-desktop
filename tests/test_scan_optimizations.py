@@ -109,9 +109,58 @@ class ScanOptimizationsTests(unittest.TestCase):
             DashboardHandler.do_POST(handler)
             service.refresh.assert_called_once_with(force=True)
             service.refresh.reset_mock()
+        handler = SimpleNamespace(path='/api/scan/check', app=(service, '127.0.0.1'),
+                                  _read_mutation_json=lambda: {}, _write_json=Mock())
+        service.request_incremental_check.return_value = True
+        DashboardHandler.do_POST(handler)
+        service.request_incremental_check.assert_called_once_with()
         with patch('backend._database_from_args') as factory, patch('backend._print_json'):
             self.assertEqual(main(['scan']), 0)
             factory.return_value.scan.assert_called_once_with(force=True)
+
+    def test_fast_response_item_metadata_matches_full_parse(self):
+        from backend import RolloutParser, ProviderCatalog
+        pad = "x" * 2048
+        raw_ok = (
+            f'{{"timestamp":"2026-12-25T06:43:53.676Z","ordinal":29,"type":"response_item",'
+            f'"payload":{{"type":"custom_tool_call_output","output":"{pad}"}}}}'
+        ).encode("utf-8")
+        slim = RolloutParser._try_fast_response_item(raw_ok)
+        self.assertIsNotNone(slim)
+        self.assertEqual(slim["type"], "response_item")
+        self.assertEqual(slim["timestamp"], "2026-12-25T06:43:53.676Z")
+        self.assertEqual(slim["payload"]["type"], "custom_tool_call_output")
+
+        # Must fall back when thread_id is present, payload is message, or tail repeats keys.
+        raw_tid = (
+            f'{{"timestamp":"2026-12-25T06:43:53.676Z","type":"response_item",'
+            f'"payload":{{"type":"custom_tool_call_output","thread_id":"sub","output":"{pad}"}}}}'
+        ).encode("utf-8")
+        self.assertIsNone(RolloutParser._try_fast_response_item(raw_tid))
+        raw_msg = (
+            f'{{"timestamp":"2026-12-25T06:43:53.676Z","type":"response_item",'
+            f'"payload":{{"type":"message","role":"user","content":"{pad}"}}}}'
+        ).encode("utf-8")
+        self.assertIsNone(RolloutParser._try_fast_response_item(raw_msg))
+        raw_dup = (
+            f'{{"timestamp":"2026-12-25T06:43:53.676Z","type":"response_item",'
+            f'"payload":{{"type":"custom_tool_call_output","output":"{pad}"}},"type":"other"}}'
+        ).encode("utf-8")
+        self.assertIsNone(RolloutParser._try_fast_response_item(raw_dup))
+
+        # Full file equivalence check including a malformed line.
+        write_lines(self.path, [
+            session(),
+            turn('gpt-test'),
+            {'timestamp': '2026-09-18T16:29:59Z', 'ordinal': 5, 'type': 'response_item',
+             'payload': {'type': 'custom_tool_call_output', 'output': pad}},
+            usage('thread-a', 'r1', 150),
+        ])
+        fast_recs, fast_errs = RolloutParser(ProviderCatalog(None)).parse(self.path)
+        slow_parser = RolloutParser(ProviderCatalog(None))
+        slow_parser._try_fast_response_item = staticmethod(lambda _raw: None)
+        slow_recs, slow_errs = slow_parser.parse(self.path)
+        self.assertEqual((fast_recs, fast_errs), (slow_recs, slow_errs))
 
     def test_background_queue_defaults_to_fast_and_coalesces_explicit_force(self):
         for force in (False, True):

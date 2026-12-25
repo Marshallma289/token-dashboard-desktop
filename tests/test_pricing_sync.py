@@ -5,6 +5,8 @@ import gzip
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -312,6 +314,18 @@ class PricingSyncWorkflowTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=4)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for frontend behavior")
+    def test_frontend_pricing_sync_flow(self):
+        root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            ["node", str(root / "tests" / "frontend_pricing_sync_harness.js")],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":

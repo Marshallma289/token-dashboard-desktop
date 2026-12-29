@@ -7,12 +7,20 @@ so no additional third-party runtime dependencies or extra WebView processes are
 from __future__ import annotations
 
 import ctypes
+import errno
+import hashlib
+import hmac
+import json
 import math
 import os
 from pathlib import Path
 import plistlib
+import secrets
 import shutil
+import socket
+import stat
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -21,6 +29,11 @@ AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "CodexTokenDashboard"
 MACOS_LAUNCH_AGENT_LABEL = "local.codextokendashboard"
 WIN_NOTIFY_TOOLTIP_MAX = 63
+
+SINGLE_INSTANCE_APP_ID = "codex-token-dashboard"
+SINGLE_INSTANCE_ENDPOINT_FILE = "desktop-instance.json"
+SINGLE_INSTANCE_LOCK_FILE = "desktop-instance.lock"
+SINGLE_INSTANCE_MAX_MESSAGE_BYTES = 1024
 
 TRAY_PANEL_WIDTH = 376
 TRAY_PANEL_HEIGHT = 484
@@ -1804,20 +1817,39 @@ class _WinFormsTrayBackend:
         self._dispatch(_apply)
 
     def bring_to_front(self) -> None:
-        def _activate() -> None:
+        def _activate() -> bool:
             self._popup.hide()
             native = getattr(self._window, "native", None)
             if native is None or getattr(native, "IsDisposed", False):
-                return
+                return False
             from System.Windows.Forms import FormWindowState
 
-            if native.WindowState == FormWindowState.Minimized:
-                native.WindowState = FormWindowState.Normal
+            was_minimized = native.WindowState == FormWindowState.Minimized
             native.Show()
-            native.Activate()
-            native.BringToFront()
+            hwnd = _extract_win32_hwnd(native)
+            if was_minimized:
+                _win32_bring_hwnd_to_front(hwnd, restore_minimized=True)
+                if native.WindowState == FormWindowState.Minimized:
+                    native.WindowState = FormWindowState.Normal
+            prev_topmost = bool(getattr(native, "TopMost", False))
+            if not prev_topmost:
+                try:
+                    native.TopMost = True
+                except Exception:
+                    pass
+            try:
+                native.Activate()
+                native.BringToFront()
+                _win32_bring_hwnd_to_front(hwnd, restore_minimized=False)
+            finally:
+                if not prev_topmost:
+                    try:
+                        native.TopMost = False
+                    except Exception:
+                        pass
+            return True
 
-        self._dispatch(_activate)
+        _dispatch_winforms_sync(self._window, _activate, timeout=2.0)
 
     def stop(self) -> None:
         self._active = False
@@ -2639,10 +2671,18 @@ class DesktopTrayController:
             window.show()
         except Exception:
             pass
-        try:
-            window.restore()
-        except Exception:
-            pass
+        # On Windows, pywebview's restore() unconditionally forces WindowState = Normal
+        # (un-maximizing maximized windows). When our WinForms backend is attached to a real
+        # native Form, bring_to_front() restores minimized windows via SW_RESTORE instead.
+        if not (
+            sys.platform == "win32"
+            and self._backend is not None
+            and getattr(window, "native", None) is not None
+        ):
+            try:
+                window.restore()
+            except Exception:
+                pass
         if self._backend is not None:
             try:
                 self._backend.bring_to_front()
@@ -2696,3 +2736,541 @@ class DesktopTrayController:
                 window.destroy()
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Single-Instance Lock & Authenticated Loopback Activation IPC
+# ---------------------------------------------------------------------------
+
+def _is_plain_local_entry(path: Path, *, directory: bool) -> bool:
+    """Return True only when path is a regular local file/directory (no symlink/reparse point)."""
+    try:
+        entry = path.lstat()
+    except OSError:
+        return False
+    valid_type = stat.S_ISDIR(entry.st_mode) if directory else stat.S_ISREG(entry.st_mode)
+    if not valid_type:
+        return False
+    if getattr(entry, "st_file_attributes", 0) & 0x400:
+        return False
+    return True
+
+
+def _extract_win32_hwnd(native: Any) -> int:
+    handle = getattr(native, "Handle", None)
+    if handle is None:
+        return 0
+    for getter in (lambda: int(handle.ToInt64()), lambda: int(handle)):
+        try:
+            value = getter()
+            if value:
+                return value
+        except Exception:
+            continue
+    return 0
+
+
+def _allow_set_foreground_window(pid: int) -> bool:
+    """Delegate Windows foreground-activation permission from a newly clicked launcher to the running instance."""
+    if os.name != "nt" or pid <= 0:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint32]
+        user32.AllowSetForegroundWindow.restype = ctypes.c_int
+        return bool(user32.AllowSetForegroundWindow(int(pid)))
+    except Exception:
+        return False
+
+
+def _win32_bring_hwnd_to_front(hwnd: int, *, restore_minimized: bool = False) -> bool:
+    """Restore a minimized Win32 window (preserving Maximized state) and/or move it to the foreground."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if restore_minimized:
+            user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.ShowWindow.restype = ctypes.c_int
+            # SW_RESTORE = 9 restores minimized windows to their prior Maximized or Normal state.
+            user32.ShowWindow(ctypes.c_void_p(int(hwnd)), 9)
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
+        return bool(user32.SetForegroundWindow(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        return False
+
+
+def _single_instance_mutex_name(data_dir: Path) -> str:
+    canonical = str(data_dir.resolve())
+    if os.name == "nt":
+        canonical = canonical.casefold()
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+    return f"Local\\CodexTokenDashboard-SingleInstance-{digest}"
+
+
+class DesktopSingleInstance:
+    """Ensure only one desktop instance runs per local data directory and wake it on relaunch."""
+
+    def __init__(self, data_dir: Path, *, app_id: str = SINGLE_INSTANCE_APP_ID) -> None:
+        self._data_dir = Path(data_dir)
+        self._app_id = app_id
+        self._token = secrets.token_hex(32)
+        self._win_mutex_handle: Optional[int] = None
+        self._posix_lock_fd: Optional[int] = None
+        self._server_socket: Optional[socket.socket] = None
+        self._server_port: Optional[int] = None
+        self._server_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._state_lock = threading.RLock()
+        self._activate_lock = threading.Lock()
+        self._activate_cb: Optional[Callable[[], None]] = None
+        self._pending_activate = False
+        self._shutting_down = False
+        self._owned = False
+
+    @property
+    def owned(self) -> bool:
+        return self._owned
+
+    @property
+    def endpoint_path(self) -> Path:
+        return self._data_dir / SINGLE_INSTANCE_ENDPOINT_FILE
+
+    @property
+    def lock_path(self) -> Path:
+        return self._data_dir / SINGLE_INSTANCE_LOCK_FILE
+
+    @property
+    def port(self) -> Optional[int]:
+        return self._server_port
+
+    def _try_acquire_lock(self) -> Optional[bool]:
+        """Try to acquire an OS-enforced process lock.
+
+        Returns True on ownership, False if another process holds it, or None on
+        unexpected OS errors (fail-open so the user is never locked out).
+        """
+        try:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+
+        if os.name == "nt":
+            try:
+                mutex_name = _single_instance_mutex_name(self._data_dir)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+                kernel32.CreateMutexW.restype = ctypes.c_void_p
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_int
+                handle = kernel32.CreateMutexW(None, 0, mutex_name)
+                err = ctypes.get_last_error()
+                if not handle:
+                    return False if err == 5 else None
+                if err == 183:  # ERROR_ALREADY_EXISTS
+                    kernel32.CloseHandle(handle)
+                    return False
+                self._win_mutex_handle = int(handle)
+                return True
+            except Exception:
+                return None
+
+        try:
+            import fcntl
+        except ImportError:
+            return None
+
+        if not _is_plain_local_entry(self._data_dir, directory=True):
+            return None
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd: Optional[int] = None
+        try:
+            fd = os.open(str(self.lock_path), flags, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._posix_lock_fd = fd
+            return True
+        except BlockingIOError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return False
+        except OSError as error:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if error.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                return False
+            return None
+
+    def _release_lock(self) -> None:
+        if self._win_mutex_handle is not None:
+            handle = self._win_mutex_handle
+            self._win_mutex_handle = None
+            try:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_int
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+            except Exception:
+                pass
+        if self._posix_lock_fd is not None:
+            fd = self._posix_lock_fd
+            self._posix_lock_fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _write_endpoint(self, port: int) -> None:
+        if not _is_plain_local_entry(self._data_dir, directory=True):
+            return
+        payload = {
+            "app": self._app_id,
+            "pid": os.getpid(),
+            "port": int(port),
+            "token": self._token,
+        }
+        temporary: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self._data_dir, mode="w", encoding="utf-8", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(payload, handle, separators=(",", ":"))
+                handle.flush()
+            if os.name != "nt":
+                try:
+                    os.chmod(temporary, 0o600)
+                except OSError:
+                    pass
+            temporary.replace(self.endpoint_path)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _read_endpoint(self) -> Optional[Dict[str, Any]]:
+        path = self.endpoint_path
+        if not _is_plain_local_entry(path, directory=False):
+            return None
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(SINGLE_INSTANCE_MAX_MESSAGE_BYTES + 1)
+            if len(raw) > SINGLE_INSTANCE_MAX_MESSAGE_BYTES:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        pid = data.get("pid")
+        port = data.get("port")
+        token = data.get("token")
+        if (
+            data.get("app") != self._app_id
+            or type(pid) is not int
+            or pid <= 0
+            or type(port) is not int
+            or not (1 <= port <= 65535)
+            or not isinstance(token, str)
+            or len(token) < 16
+        ):
+            return None
+        return {"app": self._app_id, "pid": pid, "port": port, "token": token}
+
+    def _remove_own_endpoint(self) -> None:
+        if self._server_port is None:
+            return
+        current = self._read_endpoint()
+        if (
+            current is not None
+            and current["pid"] == os.getpid()
+            and current["port"] == self._server_port
+            and hmac.compare_digest(current["token"], self._token)
+        ):
+            try:
+                self.endpoint_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _start_server(self) -> bool:
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(8)
+            sock.settimeout(0.25)
+            port = int(sock.getsockname()[1])
+        except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            return False
+
+        self._stop_event.clear()
+        self._server_socket = sock
+        self._server_port = port
+        self._write_endpoint(port)
+        self._server_thread = threading.Thread(
+            target=self._serve_loop,
+            name="codex-token-single-instance",
+            daemon=True,
+        )
+        self._server_thread.start()
+        return True
+
+    def _serve_loop(self) -> None:
+        while not self._stop_event.is_set():
+            sock = self._server_socket
+            if sock is None:
+                break
+            try:
+                conn, _addr = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle_client(conn)
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _invoke_activator(self, callback: Callable[[], None]) -> None:
+        done = threading.Event()
+
+        def _runner() -> None:
+            try:
+                with self._activate_lock:
+                    callback()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(
+            target=_runner,
+            name="codex-token-instance-activate",
+            daemon=True,
+        ).start()
+        # Keep the client connected briefly while restoring/foregrounding the window so
+        # Windows foreground activation transfer remains effective without risking a hang.
+        done.wait(1.5)
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        conn.settimeout(1.0)
+        chunks: List[bytes] = []
+        total = 0
+        while total < SINGLE_INSTANCE_MAX_MESSAGE_BYTES:
+            chunk = conn.recv(SINGLE_INSTANCE_MAX_MESSAGE_BYTES - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if b"\n" in chunk:
+                break
+        if not chunks:
+            return
+        raw = b"".join(chunks).split(b"\n", 1)[0]
+        try:
+            request = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(request, dict):
+            return
+        token = request.get("token")
+        action = request.get("action")
+        if (
+            not isinstance(token, str)
+            or not hmac.compare_digest(token, self._token)
+            or action not in ("activate", "ping")
+        ):
+            return
+
+        callback: Optional[Callable[[], None]] = None
+        reply: Dict[str, Any]
+        with self._state_lock:
+            if self._shutting_down:
+                reply = {
+                    "ok": False,
+                    "state": "shutting_down",
+                    "pid": os.getpid(),
+                    "app": self._app_id,
+                }
+            elif action == "ping":
+                reply = {
+                    "ok": True,
+                    "state": "ready" if self._activate_cb is not None else "starting",
+                    "pid": os.getpid(),
+                    "app": self._app_id,
+                }
+            elif self._activate_cb is None:
+                self._pending_activate = True
+                reply = {
+                    "ok": True,
+                    "state": "starting",
+                    "pid": os.getpid(),
+                    "app": self._app_id,
+                }
+            else:
+                callback = self._activate_cb
+                reply = {
+                    "ok": True,
+                    "state": "ready",
+                    "pid": os.getpid(),
+                    "app": self._app_id,
+                }
+
+        if callback is not None:
+            self._invoke_activator(callback)
+
+        encoded = (json.dumps(reply, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            conn.sendall(encoded)
+        except OSError:
+            pass
+
+    def _signal_existing(
+        self,
+        action: str,
+        *,
+        connect_timeout: float = 0.75,
+        read_timeout: float = 2.5,
+    ) -> Tuple[bool, str]:
+        endpoint = self._read_endpoint()
+        if endpoint is None:
+            return False, "unavailable"
+        if action == "activate":
+            _allow_set_foreground_window(endpoint["pid"])
+        payload = (
+            json.dumps({"action": action, "token": endpoint["token"]}, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        try:
+            with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=connect_timeout) as sock:
+                sock.settimeout(read_timeout)
+                sock.sendall(payload)
+                chunks: List[bytes] = []
+                total = 0
+                while total < SINGLE_INSTANCE_MAX_MESSAGE_BYTES:
+                    chunk = sock.recv(SINGLE_INSTANCE_MAX_MESSAGE_BYTES - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if b"\n" in chunk:
+                        break
+        except OSError:
+            return False, "unavailable"
+
+        if not chunks:
+            return False, "unavailable"
+        raw = b"".join(chunks).split(b"\n", 1)[0]
+        try:
+            reply = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False, "unavailable"
+        if not isinstance(reply, dict) or reply.get("app") != self._app_id:
+            return False, "unavailable"
+        state = str(reply.get("state") or "")
+        if reply.get("ok") is True:
+            return True, state or "ready"
+        if state == "shutting_down":
+            return False, "shutting_down"
+        return False, "unavailable"
+
+    def acquire_or_activate(self, *, action: str = "activate", timeout: float = 3.0) -> bool:
+        """Acquire primary ownership or wake the existing running instance.
+
+        Returns True when this process owns the single-instance lock and should
+        launch the GUI; returns False when an existing instance is already running
+        (having been signaled to activate).
+        """
+        if action not in ("activate", "ping"):
+            action = "activate"
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        shutdown_extended = False
+
+        while True:
+            acquired = self._try_acquire_lock()
+            if acquired is True:
+                self._owned = True
+                self._start_server()
+                return True
+            if acquired is None:
+                # Fail-open only on unexpected OS locking failure.
+                return True
+
+            ok, state = self._signal_existing(action)
+            if ok:
+                return False
+            if state == "shutting_down" and not shutdown_extended:
+                shutdown_extended = True
+                deadline = max(deadline, time.monotonic() + 2.5)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+
+        # Final lock check in case the previous instance just finished exiting.
+        final_attempt = self._try_acquire_lock()
+        if final_attempt is True:
+            self._owned = True
+            self._start_server()
+            return True
+        if final_attempt is None:
+            return True
+        return False
+
+    def has_pending_activation(self) -> bool:
+        with self._state_lock:
+            return self._pending_activate
+
+    def attach_activator(self, callback: Callable[[], None]) -> bool:
+        """Attach the window-activation callback and return whether an early activation arrived."""
+        with self._state_lock:
+            self._activate_cb = callback
+            was_pending = self._pending_activate
+            self._pending_activate = False
+            return was_pending
+
+    def mark_shutting_down(self) -> None:
+        with self._state_lock:
+            self._shutting_down = True
+            self._activate_cb = None
+            self._pending_activate = False
+
+    def release(self) -> None:
+        self.mark_shutting_down()
+        self._stop_event.set()
+        sock = self._server_socket
+        self._server_socket = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        thread = self._server_thread
+        self._server_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        if self._owned:
+            self._remove_own_endpoint()
+        self._server_port = None
+        self._owned = False
+        self._release_lock()

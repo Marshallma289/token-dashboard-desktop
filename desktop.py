@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 from backend import APP_VERSION, DashboardDB, DashboardService, create_server, safe_csv_row, local_data_dir
 from desktop_tray import (
+    DesktopSingleInstance,
     DesktopTrayController,
     autostart_supported,
     cleanup_hibernated_webview_data,
@@ -1012,8 +1013,55 @@ def _evaluate_cocoa_js(view: Any, script: str, parse_json: bool,
     return result
 
 
-def _start_desktop_gui(webview, *, func=None, storage_path=None) -> None:
+_COCOA_REOPEN_CALLBACK: list[Optional[Callable[[], None]]] = [None]
+_COCOA_REOPEN_CLASSES: dict[Any, Any] = {}
+
+
+def _install_cocoa_reopen_handler(cocoa_module: Any, on_reopen: Optional[Callable[[], None]]) -> Callable[[], None]:
+    """Ensure clicking the macOS Dock/Finder/Spotlight icon restores a hidden tray window."""
+    if on_reopen is None:
+        return lambda: None
+    browser_view = getattr(cocoa_module, "BrowserView", None)
+    base_delegate = getattr(browser_view, "AppDelegate", None)
+    if browser_view is None or base_delegate is None:
+        return lambda: None
+
+    _COCOA_REOPEN_CALLBACK[0] = on_reopen
+    reopen_cls = _COCOA_REOPEN_CLASSES.get(base_delegate)
+    if reopen_cls is None:
+        try:
+            import Foundation
+            yes_value = Foundation.YES
+        except Exception:
+            yes_value = True
+
+        class _CodexTokenReopenAppDelegate(base_delegate):
+            def applicationShouldHandleReopen_hasVisibleWindows_(self, _app, _has_visible_windows):
+                cb = _COCOA_REOPEN_CALLBACK[0]
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+                return yes_value
+
+        reopen_cls = _CodexTokenReopenAppDelegate
+        _COCOA_REOPEN_CLASSES[base_delegate] = reopen_cls
+
+    original_delegate = base_delegate
+    browser_view.AppDelegate = reopen_cls
+
+    def _cleanup() -> None:
+        _COCOA_REOPEN_CALLBACK[0] = None
+        if getattr(browser_view, "AppDelegate", None) is reopen_cls:
+            browser_view.AppDelegate = original_delegate
+
+    return _cleanup
+
+
+def _start_desktop_gui(webview, *, func=None, storage_path=None, on_reopen=None) -> None:
     loop_stopped = threading.Event()
+    cleanup_cocoa_reopen: Callable[[], None] = lambda: None
     if sys.platform == "win32":
         _configure_webview2_memory_flags()
     if sys.platform == "darwin":
@@ -1025,6 +1073,7 @@ def _start_desktop_gui(webview, *, func=None, storage_path=None) -> None:
             return _evaluate_cocoa_js(view, script, parse_json, cocoa.AppHelper.callAfter, loop_stopped)
 
         cocoa.BrowserView.evaluate_js = evaluate_js
+        cleanup_cocoa_reopen = _install_cocoa_reopen_handler(cocoa, on_reopen)
     try:
         webview.start(
             func=func,
@@ -1035,6 +1084,7 @@ def _start_desktop_gui(webview, *, func=None, storage_path=None) -> None:
         )
     finally:
         loop_stopped.set()
+        cleanup_cocoa_reopen()
 
 
 @contextmanager
@@ -1280,23 +1330,30 @@ def main() -> int:
         elif sys.stdout is not None:
             print(output, end="")
         return code
-    try:
-        import webview
-    except ImportError:
-        command = "py" if sys.platform == "win32" else "python3"
-        _show_startup_error(f"桌面组件尚未安装。请运行：{command} -m pip install -r requirements-desktop.txt")
-        return 1
+    # Older helpers launch the replacement from the update staging folder.
+    # Leave that folder before the cleanup worker removes it on Windows.
+    if getattr(sys, 'frozen', False) and '--update-job' in sys.argv:
+        os.chdir(installation_dir())
+    autostart_launch = '--autostart' in sys.argv
+    update_job_launch = '--update-job' in sys.argv
+    single_instance = DesktopSingleInstance(local_data_dir())
+    if not single_instance.acquire_or_activate(
+        action="ping" if autostart_launch else "activate",
+        timeout=8.0 if update_job_launch else 3.0,
+    ):
+        return 0
 
     runtime: Optional[DesktopRuntime] = None
     bridge: Optional[DesktopBridge] = None
     tray: Optional[DesktopTrayController] = None
     try:
-        # Older helpers launch the replacement from the update staging folder.
-        # Leave that folder before the cleanup worker removes it on Windows.
-        if getattr(sys, 'frozen', False) and '--update-job' in sys.argv:
-            os.chdir(installation_dir())
+        try:
+            import webview
+        except ImportError:
+            command = "py" if sys.platform == "win32" else "python3"
+            _show_startup_error(f"桌面组件尚未安装。请运行：{command} -m pip install -r requirements-desktop.txt")
+            return 1
         _wait_for_webview_cleanup()
-        autostart_launch = '--autostart' in sys.argv
         hermes_arg = Path(sys.argv[sys.argv.index('--hermes-db') + 1]) if '--hermes-db' in sys.argv else None
         ag_arg = Path(sys.argv[sys.argv.index('--antigravity-root') + 1]) if '--antigravity-root' in sys.argv else None
         runtime = DesktopRuntime(hermes_db=hermes_arg, antigravity_root=ag_arg)
@@ -1318,7 +1375,10 @@ def main() -> int:
                 return
             started = tray.start()
             if autostart_launch and started and tray.should_hide_on_close():
-                tray.hide_window()
+                if not single_instance.has_pending_activation():
+                    tray.hide_window()
+            if single_instance.attach_activator(tray.show_window):
+                tray.show_window()
 
         _attach_window_event(window, "shown", _on_shown)
         _attach_window_event(window, "closing", tray.on_window_closing)
@@ -1368,12 +1428,13 @@ def main() -> int:
             _attach_window_event(window, "loaded", _make_once_startup_confirmer(job_path, confirm_startup))
         if getattr(sys, 'frozen', False):
             threading.Thread(target=cleanup_completed_updates, args=(installation_dir(), local_data_dir(), job_path), daemon=True, name='desktop-update-cleanup').start()
-        _start_desktop_gui(webview)
+        _start_desktop_gui(webview, on_reopen=tray.show_window)
         return 0
     except Exception as error:
         _show_startup_error(f"客户端无法启动：\n{error}")
         return 1
     finally:
+        single_instance.mark_shutting_down()
         if 'auto_trim_timer' in locals():
             with auto_trim_lock:
                 t = auto_trim_timer[0]
@@ -1390,6 +1451,7 @@ def main() -> int:
         if runtime is not None:
             runtime.stop()
             _record_clean_exit()
+        single_instance.release()
         if bridge is not None and bridge._updater is not None:
             try:
                 bridge._updater.launch_installer()

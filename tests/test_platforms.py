@@ -45,7 +45,9 @@ class DesktopPlatformTests(unittest.TestCase):
             platforms = types.ModuleType('webview.platforms')
             platforms.cocoa = types.SimpleNamespace(BrowserView=types.SimpleNamespace())
             modules = {'webview': webview, 'webview.platforms': platforms}
-            with self.subTest(platform=platform), patch.object(sys, 'platform', platform), \
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(sys, 'platform', platform), \
+                    patch.object(desktop, 'local_data_dir', return_value=Path(folder)), \
                     patch.dict(sys.modules, modules), patch.object(desktop, 'DesktopRuntime') as runtime, \
                     patch.object(desktop, '_wait_for_webview_cleanup'), patch.object(desktop, '_record_clean_exit'), \
                     patch.object(desktop, '_show_startup_error') as startup_error:

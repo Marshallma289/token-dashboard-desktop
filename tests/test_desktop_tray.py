@@ -792,5 +792,338 @@ class TrayPanelDataAndMemoryTests(unittest.TestCase):
                 db.close()
 
 
+class SingleInstanceTests(unittest.TestCase):
+    def test_second_instance_wakes_running_instance_and_autostart_ping_stays_quiet(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            self.assertTrue(primary.owned)
+            self.assertTrue(primary.endpoint_path.is_file())
+
+            activations: list[str] = []
+            activated_event = threading.Event()
+
+            def _on_activate() -> None:
+                activations.append("shown")
+                activated_event.set()
+
+            self.assertFalse(primary.attach_activator(_on_activate))
+
+            # Secondary autostart ping should NOT pop open the hidden window.
+            autostart_dup = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(autostart_dup.release)
+            self.assertFalse(autostart_dup.acquire_or_activate(action="ping", timeout=1.0))
+            self.assertFalse(autostart_dup.owned)
+            self.assertEqual(activations, [])
+
+            # Secondary normal launch wakes the existing instance.
+            secondary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(secondary.release)
+            self.assertFalse(secondary.acquire_or_activate(action="activate", timeout=1.0))
+            self.assertFalse(secondary.owned)
+            self.assertTrue(activated_event.wait(1.0))
+            self.assertEqual(activations, ["shown"])
+
+            primary.release()
+            self.assertFalse(primary.endpoint_path.exists())
+
+            # After primary exits, a new instance can acquire cleanly.
+            replacement = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(replacement.release)
+            self.assertTrue(replacement.acquire_or_activate(action="activate", timeout=1.0))
+            self.assertTrue(replacement.owned)
+
+    def test_early_activation_before_window_ready_sets_pending_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            self.assertFalse(primary.has_pending_activation())
+
+            secondary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(secondary.release)
+            self.assertFalse(secondary.acquire_or_activate(action="activate", timeout=1.0))
+            self.assertTrue(primary.has_pending_activation())
+
+            # Attaching the activator consumes the pending activation atomically.
+            self.assertTrue(primary.attach_activator(lambda: None))
+            self.assertFalse(primary.has_pending_activation())
+            self.assertFalse(primary.attach_activator(lambda: None))
+
+    def test_shutdown_handoff_allows_relaunch_to_become_primary(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            primary.mark_shutting_down()
+
+            def _delayed_release() -> None:
+                time.sleep(0.15)
+                primary.release()
+
+            threading.Thread(target=_delayed_release, daemon=True).start()
+
+            next_instance = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(next_instance.release)
+            self.assertTrue(next_instance.acquire_or_activate(action="activate", timeout=2.0))
+            self.assertTrue(next_instance.owned)
+
+    def test_invalid_token_and_http_probe_are_rejected_without_activation(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            activations: list[int] = []
+            primary.attach_activator(lambda: activations.append(1))
+            assert primary.port is not None
+
+            for bogus in (
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                b'{"action":"activate","token":"wrong-token"}\n',
+                b'{"action":"quit","token":"' + primary._token.encode("ascii") + b'"}\n',
+            ):
+                with socket.create_connection(("127.0.0.1", primary.port), timeout=1.0) as sock:
+                    sock.settimeout(0.5)
+                    sock.sendall(bogus)
+                    reply = sock.recv(256)
+                self.assertEqual(reply, b"")
+            self.assertEqual(activations, [])
+
+    def test_stale_endpoint_without_live_lock_is_overwritten_on_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            stale = {
+                "app": desktop_tray.SINGLE_INSTANCE_APP_ID,
+                "pid": 999999,
+                "port": 1,
+                "token": "0" * 64,
+            }
+            (data_dir / desktop_tray.SINGLE_INSTANCE_ENDPOINT_FILE).write_text(
+                json.dumps(stale), encoding="utf-8"
+            )
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            current = primary._read_endpoint()
+            self.assertIsNotNone(current)
+            assert current is not None
+            self.assertNotEqual(current["token"], stale["token"])
+
+    def test_desktop_main_second_launch_wakes_existing_without_importing_webview_or_runtime(self):
+        import builtins
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            woke = threading.Event()
+            primary.attach_activator(woke.set)
+
+            original_import = builtins.__import__
+
+            def deny_webview(name, *args, **kwargs):
+                if name == "webview":
+                    raise AssertionError("secondary launch must not import webview")
+                return original_import(name, *args, **kwargs)
+
+            with patch.object(desktop.sys, "argv", ["desktop.py"]), \
+                 patch.object(desktop, "local_data_dir", return_value=data_dir), \
+                 patch.object(desktop, "DesktopRuntime", side_effect=AssertionError("secondary launch created runtime")), \
+                 patch.object(desktop, "_wait_for_webview_cleanup", side_effect=AssertionError("secondary launch waited")), \
+                 patch.object(desktop, "_record_clean_exit", side_effect=AssertionError("secondary launch recorded exit")), \
+                 patch("builtins.__import__", side_effect=deny_webview):
+                self.assertEqual(desktop.main(), 0)
+            self.assertTrue(woke.wait(1.0))
+
+    def test_desktop_main_autostart_cancels_hide_when_activated_before_shown(self):
+        import types
+        from unittest.mock import Mock
+
+        class _EventSlot:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+            def fire(self):
+                for fn in list(self.handlers):
+                    fn()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            shown_slot = _EventSlot()
+            fake_window = types.SimpleNamespace(
+                events=types.SimpleNamespace(
+                    shown=shown_slot,
+                    closing=_EventSlot(),
+                    minimized=_EventSlot(),
+                    restored=_EventSlot(),
+                    loaded=_EventSlot(),
+                ),
+                hide=Mock(),
+                show=Mock(),
+                restore=Mock(),
+                destroy=Mock(),
+            )
+            webview_mod = types.ModuleType("webview")
+            webview_mod.create_window = Mock(return_value=fake_window)
+            fake_tray_calls: list[str] = []
+
+            class _FakeTrayController:
+                quitting = False
+
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def attach_window(self, _w):
+                    pass
+
+                def start(self):
+                    return True
+
+                def should_hide_on_close(self):
+                    return True
+
+                def hide_window(self):
+                    fake_tray_calls.append("hide")
+
+                def show_window(self):
+                    fake_tray_calls.append("show")
+
+                def on_window_closing(self):
+                    return False
+
+                def on_window_minimized(self):
+                    pass
+
+                def on_window_restored(self):
+                    pass
+
+                def prepare_exit(self):
+                    pass
+
+            def _fake_start(**_kwargs):
+                # Simulate user clicking the app icon while autostart is still loading before shown.
+                dup = desktop_tray.DesktopSingleInstance(data_dir)
+                self.assertFalse(dup.acquire_or_activate(action="activate", timeout=1.0))
+                shown_slot.fire()
+
+            webview_mod.start = Mock(side_effect=_fake_start)
+            platforms_mod = types.ModuleType("webview.platforms")
+            platforms_mod.cocoa = types.SimpleNamespace(BrowserView=types.SimpleNamespace())
+
+            with patch.object(desktop.sys, "argv", ["desktop.py", "--autostart"]), \
+                 patch.object(desktop, "local_data_dir", return_value=data_dir), \
+                 patch.dict(desktop.sys.modules, {"webview": webview_mod, "webview.platforms": platforms_mod}), \
+                 patch.object(desktop, "DesktopRuntime") as mock_runtime, \
+                 patch.object(desktop, "DesktopTrayController", _FakeTrayController), \
+                 patch.object(desktop, "_wait_for_webview_cleanup"), \
+                 patch.object(desktop, "_record_clean_exit"), \
+                 patch.object(desktop, "_show_startup_error") as mock_err:
+                mock_runtime.return_value.start.return_value = "http://127.0.0.1:12345/?desktop=1"
+                self.assertEqual(desktop.main(), 0)
+                mock_err.assert_not_called()
+            self.assertNotIn("hide", fake_tray_calls)
+            self.assertIn("show", fake_tray_calls)
+
+    def test_windows_show_window_preserves_maximized_state_on_native_form(self):
+        class FakeRuntime:
+            database = None
+
+        controller = desktop_tray.DesktopTrayController(FakeRuntime(), enabled=True, refresh_interval=60)
+        window = _FakeWindow()
+        window.native = object()
+        fake_backend = _FakeTrayBackend()
+        controller._window = window
+        controller._backend = fake_backend
+        self.addCleanup(controller.prepare_exit)
+
+        with patch.object(desktop_tray.sys, "platform", "win32"), \
+             patch.object(desktop_tray, "restore_hibernated_webview", return_value=False), \
+             patch.object(desktop_tray, "resume_webview"):
+            controller.show_window()
+        self.assertEqual(window.shown_count, 1)
+        self.assertEqual(window.restored_count, 0)
+        self.assertEqual(fake_backend.front_calls, 1)
+
+    def test_macos_cocoa_reopen_delegate_invokes_callback_and_restores_on_exit(self):
+        import types
+        from unittest.mock import Mock
+
+        class _BaseAppDelegate:
+            def applicationShouldTerminate_(self, _app):
+                return True
+
+        cocoa = types.SimpleNamespace(
+            BrowserView=types.SimpleNamespace(AppDelegate=_BaseAppDelegate),
+            AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn()),
+        )
+        reopen_calls: list[str] = []
+        webview_mod = types.SimpleNamespace()
+
+        def _fake_start(**_kwargs):
+            delegate_cls = cocoa.BrowserView.AppDelegate
+            self.assertIsNot(delegate_cls, _BaseAppDelegate)
+            instance = delegate_cls()
+            self.assertTrue(instance.applicationShouldTerminate_(None))
+            self.assertTrue(instance.applicationShouldHandleReopen_hasVisibleWindows_(None, False))
+
+        webview_mod.start = Mock(side_effect=_fake_start)
+        with patch.object(desktop.sys, "platform", "darwin"), \
+             patch.dict(desktop.sys.modules, {"webview.platforms": types.SimpleNamespace(cocoa=cocoa)}):
+            desktop._start_desktop_gui(webview_mod, on_reopen=lambda: reopen_calls.append("reopened"))
+        self.assertEqual(reopen_calls, ["reopened"])
+        self.assertIs(cocoa.BrowserView.AppDelegate, _BaseAppDelegate)
+
+    def test_real_subprocess_relaunch_activates_primary_instance(self):
+        import subprocess
+        import sys
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            primary = desktop_tray.DesktopSingleInstance(data_dir)
+            self.addCleanup(primary.release)
+            self.assertTrue(primary.acquire_or_activate(action="activate", timeout=1.0))
+            woke = threading.Event()
+            primary.attach_activator(woke.set)
+
+            repo = Path(__file__).resolve().parents[1]
+            script = (
+                "from pathlib import Path; import sys; "
+                "from desktop_tray import DesktopSingleInstance; "
+                "inst = DesktopSingleInstance(Path(sys.argv[1])); "
+                "owned = inst.acquire_or_activate(action='activate', timeout=2.0); "
+                "inst.release(); "
+                "raise SystemExit(2 if owned else 0)"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", script, str(data_dir)],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertTrue(woke.wait(1.0))
+
+
 if __name__ == "__main__":
     unittest.main()
